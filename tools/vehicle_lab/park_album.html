@@ -1,0 +1,338 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' file:; script-src 'self' file: 'unsafe-inline'; img-src 'self' file: data:; style-src 'unsafe-inline'; connect-src 'none'; object-src 'none'; base-uri 'none'">
+<title>@@MOD@@ 试验场图册 · OpenBF42</title>
+<style>
+:root{color-scheme:dark;--ink:#f2f1e7;--sub:#aebdb7;--muted:#879891;--dark:#111b19;--base:#15221f;--raised:#1b2a27;--line:#34443e;--accent:#ffd887;--gold:#ead2a0;--green:#93c2ad;--mono:"Cascadia Mono",Consolas,monospace}
+*{box-sizing:border-box}
+body{background:#0f1816;color:var(--ink);margin:0;font:14px/1.55 "Segoe UI","Microsoft YaHei UI","PingFang SC",sans-serif}
+button,input,select{font:inherit;color:inherit;background:var(--raised);border:1px solid var(--line);border-radius:6px;cursor:pointer;padding:8px 13px;transition:background .14s ease,color .14s ease,border .14s ease}
+button:disabled{cursor:default;opacity:.35}
+button:hover:not(:disabled),select:hover{background:#253630;border-color:#54675c}
+a{color:var(--green);text-decoration:none}
+a:hover{text-decoration:underline}
+input{cursor:text}
+input:focus,select:focus,button:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+button[aria-pressed=true]{color:var(--accent);background:#353329;border-color:#8c7849}
+small{font-size:12px;color:var(--sub)}
+h1,h2,h3,p{margin:0}
+strong{font-weight:600}
+.page{max-width:1820px;margin:0 auto;padding:0 clamp(15px,3vw,58px) 42px}
+.mast,.row,.nav,.title,.filters,.views,.rail,.line{display:flex;align-items:center}
+.mast{justify-content:space-between;padding:18px 0 15px;border-bottom:1px solid var(--line);letter-spacing:.02em}
+.logo,.idx,.code,.totals,.plate{font-family:var(--mono)}
+.logo{display:flex;align-items:center;gap:12px;letter-spacing:.16em;font-size:13px;font-weight:bold}
+.logo svg{width:29px;height:29px;fill:none;stroke:var(--accent);stroke-width:1.4}
+.logo span{color:var(--sub);letter-spacing:0;font-weight:400}
+.mast nav{display:flex;align-items:center;gap:22px;font-size:13px}
+.title{justify-content:space-between;gap:18px;padding:25px 0 20px}
+h1{font-size:clamp(23px,2.2vw,34px);font-weight:630;letter-spacing:.025em;line-height:1.27}
+h1 b{color:var(--accent);font-family:var(--mono);margin-right:.32em;letter-spacing:.01em}
+.title p{margin-top:7px;color:var(--sub);font-size:13px}
+.totals{display:flex;align-items:center;gap:26px;white-space:nowrap}
+.totals span{border-left:1px solid var(--line);padding-left:20px;font-size:23px}
+.totals small{display:block;font:12px/1.4 "Microsoft YaHei UI",sans-serif;color:var(--sub)}
+.nav{gap:6px;flex-wrap:wrap;border-bottom:1px solid var(--line);padding-bottom:15px}
+.nav button{display:inline-flex;gap:9px;padding:6px 14px;align-items:center;background:transparent;border-color:transparent}
+.nav button[aria-pressed=true]{color:#13201d;background:#ecd197}
+.nav button small{font:12px var(--mono);color:inherit;opacity:.8}
+.nav #fav{margin-left:auto;border-color:var(--line)}
+.filters{gap:8px;padding:15px 0;flex-wrap:wrap}
+.filters select{max-width:min(240px,22vw);height:41px}
+.search{position:relative;flex:1;min-width:220px}
+.search svg{width:19px;position:absolute;top:11px;left:14px;stroke:var(--sub);fill:none;stroke-width:1.7}
+#filter{padding:9px 14px 9px 43px;width:100%;border-color:#53665b;background:#12211d;height:41px}
+#filter::placeholder{color:#92a29a}
+.row{justify-content:space-between;gap:8px;flex-wrap:wrap}
+.work{display:grid;grid-template-columns:minmax(0,1.08fr) minmax(0,1fr);gap:24px;align-items:start}
+.listHead{min-height:42px;font-size:13px;color:var(--sub)}
+.pager{display:flex;align-items:center;gap:11px;white-space:nowrap}
+.pager button{font-size:16px;padding:2px 12px}
+.idx{font-size:13px;color:var(--ink)}
+.tiles{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:7px 0 12px}
+.tile{display:block;position:relative;text-align:left;padding:0;overflow:hidden;min-width:0;border-radius:7px;background:var(--base)}
+.tile[aria-pressed=true]{border:1px solid var(--accent);box-shadow:0 0 0 1px var(--accent)}
+.tile .photo{position:relative;display:block;aspect-ratio:20/9;background:#26342f}
+.tile img{display:block;object-fit:cover;width:100%;height:100%}
+.tile .code{position:absolute;top:7px;left:7px;background:rgba(10,20,17,.9);border-radius:3px;color:#ffe2a5;padding:1px 6px;font-size:13px;letter-spacing:.02em}
+.star{position:absolute;top:6px;right:7px;line-height:1.5;background:#141d19cf;color:var(--accent);padding:0 4px;border-radius:3px}
+.tile .caption{display:block;padding:8px 10px 9px}
+.tile b,.tile small{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block}
+.tile b{font-weight:600;font-size:13.5px;line-height:1.5;letter-spacing:.015em}
+.tile small{font-size:11.5px;margin-top:3px}
+.panel{border:1px solid var(--line);background:var(--base);border-radius:10px;position:sticky;top:12px;min-width:0;overflow:hidden;scroll-margin-top:10px}
+.panel .head{padding:17px 19px 14px;display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.plate{font-size:18px;color:#14201d;background:var(--accent);padding:3px 10px;border-radius:4px;font-weight:bold}
+#label{font-size:clamp(16px,1.37vw,23px);font-weight:600;line-height:1.32;overflow-wrap:anywhere;flex:1}
+#mark{font-size:20px;line-height:30px;width:35px;padding:0}
+#hero{width:100%;display:block;position:relative;padding:0;border:0;border-radius:0;background:#0b100e;aspect-ratio:20/9;cursor:zoom-in;overflow:hidden}
+#hero img{display:block;width:100%;height:100%;object-fit:contain;transition:opacity .11s}
+#zoom{position:absolute;right:9px;bottom:9px;color:white;background:#14201dc9;border-radius:4px;padding:4px 8px;font-size:12px}
+.content{padding:15px 19px 18px}
+.rail,.views{flex-wrap:wrap;gap:6px}
+.rail{padding-bottom:12px}
+.rail label{font-size:13px;color:var(--sub);padding-right:6px}
+.rail button{font:14px/1.2 var(--mono);min-width:33px;padding:7px 9px}
+.views button{padding:6px 12px;font-size:13px}
+.rail small{margin-left:auto}
+.route{margin:14px 0;padding:11px 13px;border-left:2px solid #8dbba5;background:#1c302a;color:#dcebe3;line-height:1.8;font-size:13px;overflow-wrap:anywhere}
+.route b{color:#f9dfaa}
+.grid{display:grid;grid-template-columns:minmax(88px,18%) minmax(0,1fr);gap:6px 13px;line-height:1.5;font-size:13px}
+.grid>span:nth-child(odd){color:#a1b6ac}
+.grid>span:nth-child(even){overflow-wrap:anywhere}
+.code{font-size:13px;color:#e5e7de}
+.line{gap:8px;justify-content:space-between;margin-top:13px;padding-top:14px;border-top:1px solid var(--line)}
+.line button{font-size:13px;padding:7px 14px}
+.line .cta{color:var(--accent);border-color:#8c7849}
+.hint{font-size:12px;color:var(--sub);line-height:1.65;display:block;margin-top:9px}
+details{font-size:12px;color:var(--sub);margin-top:11px}
+summary{cursor:pointer;color:#abccbd}
+details p{padding-top:5px;overflow-wrap:anywhere}
+.empty{text-align:center;padding:50px 0;border:1px dashed #4d5c56;border-radius:8px;grid-column:1/-1;color:#c4d7ce}
+footer{display:flex;justify-content:space-between;flex-wrap:wrap;gap:12px;margin-top:25px;padding:14px 0;border-top:1px solid var(--line);font-size:12px;color:#98a9a1}
+[hidden]{display:none!important}
+dialog{background:#101a17;padding:0;border:1px solid #45574e;color:var(--ink);border-radius:9px;max-width:min(96vw,1450px)}
+dialog::backdrop{background:rgba(0,0,0,.88)}
+dialog img{display:block;width:min(95vw,1440px);height:auto;object-fit:contain;max-height:78vh}
+dialog .row{padding:10px 14px}
+#close{padding:5px 15px}
+#up{display:none}
+@media(min-width:1580px){.tiles{grid-template-columns:repeat(4,minmax(0,1fr))}}
+@media(max-width:1170px){.tiles{grid-template-columns:repeat(2,minmax(0,1fr))}.work{grid-template-columns:minmax(0,.92fr) minmax(0,1.08fr);gap:15px}.totals{gap:12px}.totals span{padding-left:12px;font-size:19px}.nav button{padding:5px 9px;font-size:13px}.nav #fav{margin-left:0}}
+@media(max-width:880px){.work{display:flex;flex-direction:column-reverse;align-items:stretch}.panel{position:relative;top:0}.totals{display:none}.tiles{grid-template-columns:repeat(3,minmax(0,1fr))}#up{display:inline-flex}.title{padding:17px 0 12px}.filters select{max-width:45%;flex:1}.search{flex-basis:100%}.mast{padding:12px 0}.panel .head,.content{padding:13px}.mast nav{gap:12px}.logo span{display:none}}
+@media(max-width:570px){.tiles{grid-template-columns:repeat(2,minmax(0,1fr))}.title p{font-size:12px}.nav{gap:4px}.nav button{font-size:12px;padding:5px 8px;gap:4px}.nav button small{font-size:10px}.mast nav{font-size:12px}.mast nav a:first-child{display:none}.logo{letter-spacing:.09em}.filters{gap:6px;padding:10px 0}.filters select,.filters button{padding:5px 8px;font-size:12px;min-width:0;flex:1;max-width:32%}.filters button{flex:0 0 auto}.rail small{margin-left:0;flex-basis:100%}.grid{font-size:12px}.views button,.line button{padding:6px 9px;font-size:12px}.tile .caption{padding:6px 8px}.tile b{font-size:12px}.tile small{font-size:11px}.line{gap:5px}.panel .head{gap:9px}.plate{font-size:16px}h1{font-size:22px}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<div class="page">
+<header class="mast">
+<div class="logo"><svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="11"/><path d="M16 0v10M16 22v10M0 16h10M22 16h10"/><circle cx="16" cy="16" r="2"/></svg>OPENBF42<span>ANDROID</span></div>
+<nav><a href="Vehicle-Guide.html">全模组图册</a><a href="Maps/@@MOD@@-Bays.csv">车位清单</a><a href="Maps/Training-v33.zip">地图备份</a><a href="Tests/README.md">复检记录</a></nav>
+</header>
+<div class="title"><div><h1><b>@@MOD@@</b>试验场图册</h1><p>按编号、载具名或来源地图查找，切换座位对照安卓渲染画面。</p></div><div id="totals" class="totals"></div></div>
+<nav class="nav" id="nav" aria-label="载具分类"></nav>
+<div class="filters">
+<div class="search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.2" cy="10.2" r="7.2"/><path d="M15.5 15.5L22 22"/></svg><input id="filter" type="search" placeholder="输入 T001、P38、Battle of Britain…" aria-label="搜索编号、名称、地图或座位" autocomplete="off"></div>
+<select id="source" aria-label="来源"><option value="">全部来源</option><option value="+">仅地图专属</option><option value="-">仅模组通用</option></select>
+<select id="type" aria-label="座位条件"><option value="">全部座位</option><option value="crew">多人载具</option><option value="aim">可切换观察视角</option><option value="fly">空中起步</option></select>
+<button id="clear">重置</button>
+</div>
+<main class="work">
+<section id="list" aria-label="车位列表"><div class="row listHead"><span id="matches" aria-live="polite"></span><span class="pager"><button id="prev" aria-label="上一页">‹</button><span class="idx" id="page"></span><button id="next" aria-label="下一页">›</button></span></div><div class="tiles" id="tiles"></div></section>
+<section id="panel" class="panel" aria-label="车位详情">
+<div class="head"><span class="plate" id="bay"></span><h2 id="label"></h2><button id="mark" aria-label="收藏当前车位" title="收藏车位">☆</button></div>
+<button id="hero" aria-label="放大截图"><img id="photo" alt=""><span id="zoom">放大</span></button>
+<div class="content">
+<div class="rail" id="rail"></div>
+<div class="views" id="views"></div>
+<div class="route" id="guide"></div>
+<div class="grid"><span>来源</span><span id="original"></span><span>控制节点</span><span class="code" id="owner"></span><span>相机</span><span class="code" id="camera"></span><span>观察偏移</span><span class="code" id="offset"></span></div>
+<details id="advanced"><summary>查看脚本位置与装配信息</summary><p id="path"></p><p id="position"></p><p id="restricted"></p></details>
+<div class="line"><button id="left">‹ 上一个</button><button id="copy" class="cta">复制编号</button><button id="up">车位列表</button><button id="right">下一个 ›</button></div>
+<small class="hint" id="status" aria-live="polite"></small>
+</div>
+</section>
+</main>
+<footer><span>安卓模拟器截图 · 1200 × 540 · 含开发阶段同一装配的截图，场地布置以当前全模组图册为准</span><span>← → 切换车位　/ 搜索　Esc 关闭大图</span></footer>
+</div>
+<dialog id="viewer"><div class="row"><span id="largeCaption"></span><button id="close">关闭</button></div><img id="large" alt="放大的座位画面"></dialog>
+<script>
+"use strict";
+const sourceRows=@@RECORDS@@;
+
+const node=id=>document.getElementById(id);
+const edge=matchMedia("(max-width:880px)");
+const stamp='OpenBF42.@@MOD@@.saved.v1', labels={A:"飞机",W:"水上飞机",S:"舰船",T:"履带载具",G:"地面载具",F:"固定设施"};
+const branch={cq:"地图专属",sp:"单人",coop:"合作",axis:"轴心单人"};
+const names={in:"第一人称",next:"观察 / 开镜",chase:"后方",front:"正面"};
+const atlas="Maps/@@MOD@@-Views/";
+const photoPath=id=>atlas+id[0]+"/"+id;
+const plain=value=>value.toLowerCase().replace(/[\s_().\-\/]+/g,"");
+const display=value=>value.replaceAll("_"," ");
+const amount=n=>n.toLocaleString("zh-CN");
+const pool=sourceRows.map(([id,title,origin,mode,map,batch,n,air,seats,hidden,xyz,source,originalID])=>
+ ({id,title,origin,mode,map,batch,n,air,seats,hidden,xyz,source,originalID,
+ search:plain([id,title,origin,branch[mode]||"模组通用",labels[id[0]],map,...seats.flatMap(s=>[s[1],s[2]])].join(" "))}));
+const lookup=new Map(pool.map(row=>[row.id,row]));
+const make=(tag,txt,cls)=>{const e=document.createElement(tag);if(txt!==undefined)e.textContent=txt;if(cls)e.className=cls;return e;};
+function button(txt,action,on,cls){const el=make("button",txt,cls);el.type="button";el.addEventListener("click",action);if(on!==undefined)el.setAttribute("aria-pressed",String(on));return el}
+for(const [n,t] of [[pool.length,"车位"],[pool.reduce((sum,r)=>sum+r.seats.length,0),"可用座位"],[new Set(pool.map(r=>r.map)).size,"试验场"]]){
+ const value=make("span",amount(n));value.append(make("small",t));node("totals").append(value);
+}
+for(const map of [...new Set(pool.map(r=>r.origin).filter(Boolean))].sort((a,b)=>a.localeCompare(b,"en"))){
+ node('source').add(new Option(display(map),map));
+}
+const existing=location.hash.slice(1).split("-");
+const initial=lookup.get(existing[0])||lookup.get("A001")||pool[0];
+let saved=new Set(),local=true;
+try{saved=new Set(JSON.parse(localStorage.getItem(stamp)||"[]").filter(x=>lookup.has(x)))}catch{local=false}
+let kind="*",onlySaved=false,page=0,selection=null,seat=null,style="in",subset=[],shot=null,generation=0;
+const per=12;
+const fallback="点击图片放大，或用左右方向键浏览车位。";
+function menu(){
+ const nav=node("nav");nav.replaceChildren();
+ for(const [key,label] of [["*","全部"],["A","飞机"],["W","水上飞机"],["S","舰船"],["T","履带"],["G","地面"],["F","固定设施"]]){
+  const count=key==="*"?pool.length:pool.filter(r=>r.id[0]===key).length;
+  if(count){const b=button(label,()=>{kind=key;filter()},kind===key);b.dataset.kind=key;b.append(make("small",amount(count)));nav.append(b)}
+ }
+ const b=button("★ 收藏",()=>{onlySaved=!onlySaved;filter()},onlySaved);b.id="fav";b.append(make("small",String(saved.size)));nav.append(b)
+}
+function list(){
+ menu();
+ const start=page*per;
+ node("matches").textContent=amount(subset.length)+" 个车位";
+ node("page").textContent=(subset.length?page+1:0)+" / "+Math.ceil(subset.length/per);
+ node("prev").disabled=!page;node("next").disabled=start+per>=subset.length;
+ const tiles=node("tiles");tiles.replaceChildren();
+ if(!subset.length){
+  nodesEmpty();
+  return;
+ }
+ node("panel").hidden=false;
+ for(const r of subset.slice(start,start+per)){
+  const b=button("",()=>{focusBay(r);if(edge.matches)node("panel").scrollIntoView({block:"start"})},r===selection,"tile");
+  b.setAttribute("aria-label",r.id+" "+display(r.title));
+  b.title=r.id+" · "+display(r.title)+" · "+(display(r.origin)||"模组通用");
+  b.dataset.id=r.id;
+  const frame=make("span",undefined,"photo"),img=make("img");
+  img.alt="";img.src=photoPath(r.id)+".webp";img.loading="lazy";
+  frame.append(img,make("span",r.id,"code"));if(saved.has(r.id))frame.append(make("span","★","star"));
+  const desc=make("span",undefined,"caption");
+  desc.append(make("b",display(r.title)),make("small",r.seats.length+" 座 · "+(r.origin?display(r.origin):labels[r.id[0]])));
+  b.append(frame,desc);tiles.append(b);
+ }
+}
+function nodesEmpty(){
+ node("panel").hidden=true;
+ node("tiles").append(make("div",onlySaved&&!saved.size?"先点车位旁的星号收藏，再回来查看。":"没有匹配的车位，请缩短名称或重置条件。","empty"));
+}
+function filter(preferred){
+ const query=node("filter").value.trim(),origin=node("source").value,limit=node("type").value;
+ const words=query.split(/\s+/).map(plain).filter(Boolean);
+ const exact=plain(query);
+ subset=pool.filter(r=>(kind==="*"||r.id[0]===kind)&&(!onlySaved||saved.has(r.id))&&
+   (!origin||(origin==="+"?!!r.origin:origin==="-"?!r.origin:r.origin===origin))&&
+   (!limit||(limit==="crew"?r.seats.length>1:limit==="fly"?r.air:r.seats.some(s=>s[4].includes("next"))))&&
+   words.every(w=>r.search.includes(w)));
+ if(exact)subset.sort((a,b)=>Number(b.id.toLowerCase()===exact)-Number(a.id.toLowerCase()===exact)||
+   Number(plain(b.title)===exact)-Number(plain(a.title)===exact));
+ page=0;
+ if(!subset.length){selection=null;shot=null;generation++;list();return}
+ const r=preferred&&subset.includes(preferred)?preferred:subset[0];
+ focusBay(r,r===initial&&preferred===initial?existing.slice(1):[]);
+}
+function updatePhoto(){
+ const r=selection,s=seat;
+ if(!r||!s)return;
+ const title=r.id+" · "+display(r.title)+" · "+s[0]+" 号位 · "+names[style];
+ const key=s[0]+"-"+style;
+ if(shot&&!shot[key]){node("status").textContent="缺少所选视角的截图。请保留 Maps 文件夹。";return}
+ const photo=node("photo");
+ photo.alt=title;
+ photo.src=shot?"data:image/webp;base64,"+shot[key]:photoPath(r.id)+".webp";
+ photo.style.opacity=shot?"1":".55";
+ if(node("viewer").open){node("largeCaption").textContent=title;node("large").src=photo.src;node("large").alt=title}
+ try{history.replaceState(null,"","#"+r.id+"-"+s[0]+"-"+style)}catch{}
+}
+function showReadbacks(code,photos){
+ if(!selection||code!==selection.id)return;
+ shot=photos;node("status").textContent=fallback;updatePhoto();
+}
+function focusBay(r,pref=[]){
+ if(!r)return;
+ const index=subset.indexOf(r);page=Math.floor(index/per);
+ const same=r===selection;selection=r;
+ if(!same){
+  const request=++generation;
+  shot=null;
+  seat=r.seats.find(s=>s[0]===Number(pref[0]))||r.seats[0];
+  style=seat[4].includes(pref[1])?pref[1]:"in";
+  const script=document.createElement("script");
+  script.src=photoPath(r.id)+".js";
+  script.onload=()=>script.remove();
+  script.onerror=()=>{if(request===generation)node("status").textContent="无法读取图像。请把图册和 Maps 文件夹放在同一目录。";script.remove()};
+  node("status").textContent="正在读取本地截图…";
+  document.body.append(script);
+ }
+ node("left").disabled=index<=0;node("right").disabled=index>=subset.length-1;
+ node("bay").textContent=r.id;node("label").textContent=display(r.title);
+ node("mark").textContent=saved.has(r.id)?"★":"☆";node("mark").setAttribute("aria-pressed",String(saved.has(r.id)));
+ const src=r.origin?display(r.origin)+" · "+branch[r.mode]:"模组通用";
+ node("original").textContent=src;
+ node("path").textContent=r.source;
+ node("position").textContent="组件数 "+r.n+"　内部批次 "+r.batch+"　坐标 "+r.xyz.join(" / ");
+ node("restricted").textContent=r.hidden.length?"脚本控制位 "+r.hidden.join("、")+"，没有入座入口或可用换座路径。":"";
+ node("copy").textContent="复制编号";
+ list();details();
+}
+function details(){
+ const r=selection;
+ if(!r)return;
+ const rail=node("rail");rail.replaceChildren(make("label","座位"));
+ for(const target of [...r.seats].sort((a,b)=>a[0]-b[0])){
+  const b=button(target[0],()=>{seat=target;if(!seat[4].includes(style))style="in";details()},seat===target);
+  b.title=target[0]+" 号位 · "+target[1];rail.append(b);
+ }
+ rail.append(make("small",r.seats.length+" 个可用座位"));
+ const views=node("views");views.replaceChildren();
+ for(const [id,label] of Object.entries(names)){
+  if(!seat[4].includes(id))continue;
+  const b=button(label,()=>{style=id;details()},id===style);b.dataset.view=id;views.append(b);
+ }
+ node("owner").textContent=seat[1];node("camera").textContent=seat[2];node("offset").textContent=seat[3];
+ const instructions=node("guide");
+ instructions.replaceChildren("打开 ",make("b",display(r.map)),"，部署后点屏幕上方的「选车目录」，输入 ",make("b",r.id),"。");
+ const first=r.seats[0][0];
+ if(seat[0]!==first)instructions.append("查看 "+seat[0]+" 号位时，请按原座位权限换座或从独立入口进入。");
+ if(style==="next")instructions.append("使用切换视角查看第二个观察位置。");
+ if(r.air)instructions.append("此机型从空中起步。");
+ if(r.originalID!==r.id)instructions.append("拍摄时的车位牌为 "+r.originalID+"，新版请使用 "+r.id+"。");
+ updatePhoto();
+}
+function step(direction){
+ const i=subset.indexOf(selection)+direction;
+ if(i>=0&&i<subset.length)focusBay(subset[i]);
+}
+node("filter").oninput=()=>filter();
+node("source").onchange=node("type").onchange=()=>filter();
+node("clear").onclick=()=>{node("filter").value=node("source").value=node("type").value="";kind="*";onlySaved=false;filter();node("filter").focus()};
+node("prev").onclick=()=>focusBay(subset[(page-1)*per]);
+node("next").onclick=()=>focusBay(subset[(page+1)*per]);
+node("left").onclick=()=>step(-1);node("right").onclick=()=>step(1);
+node("up").onclick=()=>node("list").scrollIntoView({block:"start"});
+node("mark").onclick=()=>{
+ const key=selection.id;
+ if(saved.has(key))saved.delete(key);else saved.add(key);
+ if(local)try{localStorage.setItem(stamp,JSON.stringify([...saved]))}catch{local=false}
+ if(onlySaved)filter(selection);else focusBay(selection);
+ if(!local)node("status").textContent="此浏览器只会保留本次打开期间的收藏。";
+};
+node("copy").onclick=async()=>{
+ const code=selection.id;
+ let ok=false;
+ try{await navigator.clipboard.writeText(code);ok=true}catch{
+  const field=make("textarea");field.value=code;field.style.position="fixed";field.style.left="-2000px";
+  document.body.append(field);field.select();try{ok=document.execCommand("copy")}catch{}field.remove();
+ }
+ if(selection&&selection.id===code){
+  node("copy").textContent=ok?"已复制 "+code:code;
+  if(!ok){const range=document.createRange();range.selectNodeContents(node("bay"));getSelection().removeAllRanges();getSelection().addRange(range);node("status").textContent="编号已选中，可按 Ctrl + C 复制。"}
+ }
+};
+node("hero").onclick=()=>{node("viewer").showModal();updatePhoto()};
+node("close").onclick=()=>node("viewer").close();
+node("viewer").onclick=e=>{if(e.target===node("viewer"))node("viewer").close()};
+document.addEventListener("keydown",e=>{
+ if(e.altKey||e.ctrlKey||e.metaKey||/INPUT|SELECT|TEXTAREA/.test(e.target.tagName))return;
+ if(e.key==="/"){if(!node("viewer").open){e.preventDefault();node("filter").focus();node("filter").select()}}
+ if(e.key==="ArrowRight"||e.key==="ArrowLeft"){e.preventDefault();step(e.key==="ArrowRight"?1:-1)}
+});
+filter(initial);
+</script>
+</body>
+</html>

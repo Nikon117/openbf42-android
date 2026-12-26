@@ -1,0 +1,500 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "ce_drive_axes.hpp"
+#include "passive_vehicle_physics.hpp"
+#include "willy_ground_physics.hpp"
+#include "ce_truck_physics.hpp"
+#include "ce_helicopter_physics.hpp"
+#include "ce_fighter_physics.hpp"
+#include "mesh_landscape.hpp"
+namespace bf {
+namespace {
+ce::GroundQuery ceHostedGround(const Terrain& terrain) {
+    return [&terrain](float x,float z)->std::optional<ce::GroundSurface>{
+        if(terrain.landscape){
+            const auto face=terrain.landscape->at(x,z);
+            if(!face)return {};
+            return ce::GroundSurface{face->height,face->normal};
+        }
+        const auto face=terrain.facetedCollisionSurfaceAt(x,z);
+        return ce::GroundSurface{face.height,face.normal};
+    };
+}
+ce::GroundRay ceHostedRay(const Terrain& terrain) {
+    if(!terrain.landscape)return {};
+    return [&terrain](V3 start,V3 displacement)->std::optional<ce::GroundHit>{
+        auto hit=terrain.landscape->intersect(start,displacement);
+        if(!hit)return {};
+        return ce::GroundHit{hit->point,hit->normal,hit->penetration};
+    };
+}
+}
+#include "ce_fighter_hosted.inc"
+#include "ce_truck_hosted.inc"
+#include "ce_helicopter_hosted.inc"
+namespace {
+float scalar(const VehicleNode& n,const char* name,float fallback){return n.properties.count(name)?n.scalar(name):fallback;}
+CarEngineSettings stoppedGroundEngine(const VehicleNode& n) {
+    // Engine constructor defaults; stopped engines hold zero RPM. Controls are
+    // deliberately absent, so the car-only input controller is never invoked.
+    float clutchTime=scalar(n,"setgearchangetime",1);demand(clutchTime>0,"Invalid passive engine gear-change time");
+    return {{-1,1,0,0},scalar(n,"settorque",60),scalar(n,"setdifferential",10),
+        0,0,clutchTime,CarEngineSettings::gearCount(n)};
+}
+}
+PassiveVehiclePhysics::PassiveVehiclePhysics(const VehicleModel& model,const std::map<std::string,Mesh>& meshes,
+    const Terrain& t,const ContactMaterials& m):VehicleDynamics(model,meshes,t),terrain(t),materials(m) {
+    nodeSleepiness.assign(model.nodes.size(),100);
+    airController=model.nodes.front().type=="playercontrolobject"&&
+        model.nodes.front().properties.count("setvehiclecategory")&&
+        canonical(model.nodes.front().properties.at("setvehiclecategory"))=="vcair";
+    for(size_t i=0;i<model.nodes.size();++i) {
+        const auto& n=model.nodes[i];
+        if(n.type=="wing")wings.emplace(i,PassiveVehicleWing::load(n));
+        if(n.type=="floatingbundle")floaters.emplace(i,PassiveVehicleFloater::load(n));
+        if(n.type=="engine") {
+            auto binding=n.properties.find("setenginetype");
+            const auto type=binding==n.properties.end()?std::string{}:canonical(binding->second);
+            if(type.empty()){
+                // A passive mechanical carrier still needs its wheel and
+                // audio state, but has no input binding to turn it on.
+                groundEngines.emplace(i,CarEngine(stoppedGroundEngine(n)));
+            }else if(type=="c_etplane")aircraftEngines.emplace(i,AircraftEngine(n));
+            else if(type=="c_etrocket")rocketEngines.emplace(i,AircraftEngine(n));
+            else if(type=="c_etship")shipEngines.emplace(i,ShipVehicleEngine(n));
+            else if(type=="c_ettorpedo")torpedoEngines.emplace(i,ShipVehicleEngine(n));
+            else if(type=="c_ettank")trackedEngines.emplace(i,TrackedVehicleEngine(n));
+            else {
+                demand(type=="c_etcar","Unrecovered passive engine type");
+                // A station can use a ground-type engine to animate its
+                // own child equipment on an aircraft, ship or tracked hull.
+                const bool controlled=graph.modelIndex.controlOwner(i).has_value()&&
+                    (n.properties.count("setinputtoroll")||n.properties.count("setinputtoyaw")||n.properties.count("setinputtopitch"));
+                auto& e=groundEngines.emplace(i,CarEngine(controlled?CarEngineSettings::load(n):stoppedGroundEngine(n))).first->second;
+                if(controlled)e.configure(n);
+            }
+        }
+        if(n.type=="landinggear")landingGear.emplace(i,AircraftLandingGear::load(n));
+        if(model.name=="corsair"&&n.type=="rotationalbundle"&&
+            (n.properties.count("setinputtoyaw")||n.properties.count("setinputtopitch")||n.properties.count("setinputtoroll")))
+            aircraftRotations.emplace(i,AircraftRotation::load(n));
+        else if(n.type=="rotationalbundle")turrets.emplace(i,VehicleTurret::load(n));
+        if(!graph.nodes[i]->hasResponse)continue;
+        uint8_t grip=1;
+        if(n.type=="spring") {
+            grip=VehicleSpring::initialGrip(n);
+            springs.emplace(i,VehicleSpring{n.relative.columns[3].xyz,V3{0,0,0},n.scalar("setstrength"),n.scalar("setdamping")});
+        }
+        responses.emplace(i,VehicleResponse(grip));
+    }
+    // The registries are complete at construction. Only their values and
+    // ownership change during a round. Preserve ObjectManager order.
+    inputMask.resize(model.nodes.size());
+    for(size_t i=0;i<model.nodes.size();++i){
+        uint8_t mask=0;
+        if(springEffectContacts.count(i))mask|=Spring;
+        if(trackedEngines.count(i)||shipEngines.count(i)||torpedoEngines.count(i)||
+           rocketEngines.count(i)||aircraftEngines.count(i)||groundEngines.count(i))mask|=Engine;
+        if(landingGear.count(i)||wings.count(i)||aircraftRotations.count(i)||turrets.count(i))mask|=MovingPart;
+        if(floaters.count(i))mask|=Floating;
+        if(cameraStates.count(i))mask|=Camera;
+        if(responses.count(i))mask|=Grip;
+        inputMask[i]=mask;
+        if(mask)inputNodes.push_back(i);
+    }
+}
+bool handleVehicleEquipmentControlMessage(VehicleCollisionGraph& graph,VehicleDynamics* body,size_t i,
+        int message,const std::function<void(ObjectNode&)>& dispatchChild){
+    if(message<2||message>5)return false;
+    auto& node=*graph.nodes.at(i);
+    auto& type=graph.model.nodes.at(i).type;
+    // Passive kit parts and obstacles derive from SimpleObject. Control
+    // messages 2..5 have no action and stop at this node for both human
+    // and AI control. Their collision and damage messages are separate.
+    if(type=="kitpart"||type=="obstacle")return true;
+    if(type=="supplydepot")return true; // SupplyDepot::handleMessage (0x1603e4) is a bare blr.
+    if(type=="wing"||type=="floatingbundle"){
+        demand(node.mobile,"Vehicle equipment message requires its physics node");
+        return true; // Both overrides return without entering Bundle on control messages.
+    }
+    auto* physics=dynamic_cast<PassiveVehiclePhysics*>(body);
+    auto* car=dynamic_cast<WillyGroundPhysics*>(body);
+    if(body&&&body->graph!=&graph)return false;
+    CarEngine* engine=nullptr;
+    if(type=="engine"){
+        if(car)engine=car->componentEngine(i);
+        else if(physics){
+            if(auto ship=physics->shipEngines.find(i);ship!=physics->shipEngines.end()){
+                engine=&ship->second.state;
+            }else if(auto tracked=physics->trackedEngines.find(i);tracked!=physics->trackedEngines.end()){
+                engine=&tracked->second.drive;
+            }else if(auto air=physics->aircraftEngines.find(i);air!=physics->aircraftEngines.end())engine=&air->second.state;
+            else if(auto rocket=physics->rocketEngines.find(i);rocket!=physics->rocketEngines.end())engine=&rocket->second.state;
+            else if(auto torpedo=physics->torpedoEngines.find(i);torpedo!=physics->torpedoEngines.end())engine=&torpedo->second.state;
+            else if(auto ground=physics->groundEngines.find(i);ground!=physics->groundEngines.end())engine=&ground->second;
+        }
+        if(!engine)return false;
+        if(message==3)engine->clearInput();
+    }else if(type=="spring"){
+        if(!body)return false;
+        // Spring::handleMessage sets the occupied bit before Bundle dispatches
+        // to its children. Only the when-occupied grip mode uses this bit.
+        auto response=body->responses.find(i);
+        if(response!=body->responses.end()&&(response->second.grip&8)&&(message==2||message==3))
+            response->second.grip=message==2?10:9;
+    }else if(type=="rotationalbundle"){
+        if(message==3){
+            if(physics){
+                if(auto t=physics->turrets.find(i);t!=physics->turrets.end())t->second.leave();
+                else if(!physics->aircraftRotations.count(i))return false;
+            }else if(car)car->leaveStationRotation(i);
+            else return false;
+            // Car steering and aircraft rotation sample the current packet
+            // directly. Their angles and angular speeds survive message 3.
+        }
+    }else if(type!="lodobject"&&type!="sonarobject"&&type!="landinggear")return false;
+    // Bundle's virtual getChild selects the current LOD. Reading sibling after
+    // each message preserves attachments changed during dispatch.
+    for(auto* child=node.object.child(graph.context);child;child=child->sibling)dispatchChild(*child);
+    if(engine){
+        // PhysicsEngine::enterPush at 4cba8 is a single blr.
+        if(message==4&&!engine->disabled)engine->running=true;
+        if(message==5)engine->running=false;
+    }
+    return true;
+}
+CarEngine* PassiveVehiclePhysics::wheelEngine(size_t index) {
+    for(int i=graph.model.nodes.at(index).parent;i>=0;i=graph.model.nodes[i].parent) {
+        if(auto it=groundEngines.find(size_t(i));it!=groundEngines.end())return &it->second;
+        if(auto it=trackedEngines.find(size_t(i));it!=trackedEngines.end())return &it->second.drive;
+        if(auto it=aircraftEngines.find(size_t(i));it!=aircraftEngines.end())return &it->second.state;
+        if(auto it=rocketEngines.find(size_t(i));it!=rocketEngines.end())return &it->second.state;
+        if(auto it=shipEngines.find(size_t(i));it!=shipEngines.end())return &it->second.state;
+        if(auto it=torpedoEngines.find(size_t(i));it!=torpedoEngines.end())return &it->second.state;
+        if(graph.model.nodes[i].type=="engine")return nullptr;
+    }
+    return nullptr;
+}
+TrackedVehicleEngine* PassiveVehiclePhysics::trackedWheelEngine(size_t index) {
+    for(int i=int(index);i>=0;i=graph.model.nodes[i].parent) {
+        if(auto it=trackedEngines.find(size_t(i));it!=trackedEngines.end())return &it->second;
+        if(graph.model.nodes[i].type=="engine")return nullptr;
+    }
+    return nullptr;
+}
+void PassiveVehiclePhysics::input(bool driver,float throttle,float yaw) {
+    if(tracked()){trackedInput(driver,{driver?throttle:0,driver?yaw:0,0,0,0,0});return;}
+    if(ship()){shipInput(driver,{driver?throttle:0,driver?yaw:0,0,0,0,0});return;}
+    demand(!driver||aircraft()||stationary()||engineLessPlayerObject(),"Passive vehicle controls are not connected");
+    updateInput(driver,{driver?throttle:0,driver?yaw:0,0,0},{throttle,yaw});
+}
+void PassiveVehiclePhysics::aircraftInput(bool occupied,float throttle,float yaw,float pitch,float roll) {
+    demand(aircraft(),"Aircraft controls require a recovered plane provider");
+    AircraftInput flight=occupied?AircraftInput{throttle,yaw,pitch,roll}:AircraftInput{};
+    updateInput(occupied,flight,{flight.throttle,flight.yaw,flight.pitch,flight.roll});
+}
+void PassiveVehiclePhysics::trackedInput(bool occupied,const VehicleTurretInput& input) {
+    demand(tracked(),"Tracked controls require a recovered tracked provider");
+    updateInput(occupied,{},occupied?input:VehicleTurretInput{});
+}
+void PassiveVehiclePhysics::shipInput(bool occupied,const VehicleTurretInput& input) {
+    demand(ship(),"Ship controls require a recovered ship provider");
+    updateInput(occupied,{},input);
+}
+float PassiveVehiclePhysics::aircraftRPM() const{return aircraftEngines.empty()?0:aircraftEngines.begin()->second.state.rpm;}
+float PassiveVehiclePhysics::aircraftThrottle() const{return aircraftEngines.empty()?0:aircraftEngines.begin()->second.state.settings.throttleFraction();}
+void PassiveVehiclePhysics::controlRotations(std::optional<size_t> owner,const VehicleTurretInput& input) {
+    if(importedHelicopter){
+        auto& state=importedHelicopter->input;
+        state.occupied=owner==0&&!destroyed(0);
+        state.throttle=input.throttle;
+        state.pitch=input.pitch;
+        state.roll=-input.roll;
+        state.yaw=-input.yaw;
+    }
+    if(importedFighter){
+        auto& state=importedFighter->input;
+        state.occupied=owner==0&&!destroyed(0);
+        state.throttle=state.occupied?input.throttle:0;
+        state.pitch=state.occupied?input.pitch:0;
+        state.roll=state.occupied?-input.roll:0;
+        state.yaw=state.occupied?-input.yaw:0;
+    }
+    if(importedTruck){
+        importedTruck->occupied=owner==0;
+        importedTruck->throttle=owner==0?input.throttle:0;
+        importedTruck->turn=owner==0?input.yaw:0;
+    }
+    for(auto& [i,t]:turrets){
+        auto pco=graph.modelIndex.controlOwner(i);
+        if(pco==rotationalOwner&&pco!=owner)t.leave();
+    }
+    if(owner)inputStationRotations(*owner,input);
+    rotationalOwner=owner;
+}
+void PassiveVehiclePhysics::inputStationRotations(size_t owner,const VehicleTurretInput& input){
+    if(destroyed(owner))return;
+    for(auto& [i,e]:groundEngines)if(graph.modelIndex.controlOwner(i)==owner&&
+        graph.model.nodes[i].properties.count("setenginetype")){
+        auto* a=armorFor(i);
+        e.setOccupied(true,a&&(a->critical||a->destroyed));
+        e.sampleInput(input);e.stationSampled=true;
+    }
+    for(auto& [i,t]:turrets)if(graph.modelIndex.controlOwner(i)==owner){
+        auto* a=armorFor(i);t.input(input,a&&a->critical);
+    }
+    for(auto& [i,f]:floaters)if(graph.modelIndex.controlOwner(i)==owner){
+        auto* a=armorFor(i);f.input(input,a&&a->critical);
+    }
+}
+void PassiveVehiclePhysics::updateInput(bool occupied,const AircraftInput& input,const VehicleTurretInput& trackInput) {
+    if(removed())return;
+    // ObjectManager's update map is ordered by Object ID (0x1a22d8,0x1a2374).
+    // This retained authored tree follows parent-before-child construction.
+    for(size_t i:inputNodes)updateInputNode(i,occupied,input,trackInput);
+}
+std::optional<bool> PassiveVehiclePhysics::toggleManualLandingGear(){
+    for(const auto& [index,gear]:landingGear){
+        if(graph.modelIndex.controlOwner(index)!=0)continue;
+        const auto& axes=gear.rotation.axes;
+        if(std::any_of(axes.begin(),axes.end(),[](const auto& axis){
+            return axis.maxSpeed!=0&&(axis.acceleration!=0||axis.constantRotation!=0);
+        })){
+            manualGearRetract=!manualGearRetract.value_or(gear.retract);
+            return manualGearRetract;
+        }
+    }
+    return {};
+}
+void PassiveVehiclePhysics::updateStationNode(size_t i,bool driver,const VehicleTurretInput& input){
+    if(!removed())updateInputNode(i,driver,{input.throttle,input.yaw,input.pitch,input.roll},input);
+}
+void PassiveVehiclePhysics::updateInputNode(size_t i,bool occupied,const AircraftInput& input,const VehicleTurretInput& trackInput){
+    const auto mask=inputMask.at(i);
+    if(!mask)return;
+    if(mask&Spring)updateSpringEffects(i);
+    auto& node=graph.nodes[i]->object;
+    const auto& source=graph.model.nodes[i];bool changed=false;
+    if(mask&(Engine|MovingPart)){
+        if(auto tracked=trackedEngines.find(i);tracked!=trackedEngines.end()) {
+            auto& e=tracked->second;auto* a=armorFor(i);auto owner=graph.modelIndex.controlOwner(i);
+            const bool disabled=a&&(a->critical||a->destroyed);
+            // This provider accepts only the selected root PCO. A nested gun
+            // seat does not start or steer its ancestor's engine.
+            e.drive.setOccupied(occupied&&owner&&*owner==0&&!destroyed(0),disabled);
+            e.input(e.drive.running?trackInput:VehicleTurretInput{});e.update(1.f/30);
+        }else if(auto engine=shipEngines.find(i);engine!=shipEngines.end()) {
+            auto& e=engine->second;auto* a=armorFor(i);auto owner=graph.modelIndex.controlOwner(i);
+            const bool driver=occupied&&owner&&*owner==0&&!destroyed(0);
+            const bool wasRunning=e.state.running;e.state.setOccupied(driver,a&&(a->critical||a->destroyed));
+            if(wasRunning&&!e.state.running)e.clearInput();
+            if(driver)e.input(trackInput);
+            e.update(1.f/30);
+        }else if(auto engine=torpedoEngines.find(i);engine!=torpedoEngines.end()) {
+            // The original Engine constructor already sent message4. There
+            // is no player/PCO input for this autonomous flags25 branch.
+            engine->second.update(1.f/30);
+        }else if(auto engine=rocketEngines.find(i);engine!=rocketEngines.end()) {
+            engine->second.updateAutonomous(1.f/30);
+        }else if(auto engine=aircraftEngines.find(i);engine!=aircraftEngines.end()) {
+            auto* a=armorFor(i);auto owner=graph.modelIndex.controlOwner(i);
+            bool driver=occupied&&owner&&*owner==0&&!destroyed(0);
+            engine->second.input(trackInput,driver,a&&(a->critical||a->destroyed),1.f/30);
+            if(propellerStep&&engine==aircraftEngines.begin())sampledPropellerInput=driver?trackInput:VehicleTurretInput{};
+        }else if(auto engine=groundEngines.find(i);engine!=groundEngines.end()) {
+            auto& e=engine->second;
+            auto* a=armorFor(i);
+            if(!e.stationSampled||(a&&(a->critical||a->destroyed))){
+                e.setOccupied(false,a&&(a->critical||a->destroyed));e.clearInput();
+            }
+            e.stationSampled=false;
+            e.updateControls(1.f/30);
+        }else if(auto gear=landingGear.find(i);gear!=landingGear.end()) {
+            float rpm=gear->second.downRPM;
+            for(int ancestor=source.parent;ancestor>=0;ancestor=graph.model.nodes[ancestor].parent){
+                if(auto e=groundEngines.find(size_t(ancestor));e!=groundEngines.end()){rpm=e->second.rpm;break;}
+                if(auto e=aircraftEngines.find(size_t(ancestor));e!=aircraftEngines.end()){rpm=e->second.state.rpm;break;}
+            }
+            auto p=node.worldPosition();float height=p.y-std::max(terrain.facetedCollisionSurfaceAt(p.x,p.z).height,terrain.waterLevelAt(p));
+            node.relative=gear->second.update(height,rpm,1.f/30,body.linear.velocity,
+                manualGearRetract&&graph.modelIndex.controlOwner(i)==0?manualGearRetract:std::nullopt);changed=gear->second.rotation.changed;
+        }else if(auto wing=wings.find(i);wing!=wings.end()) {
+            float value=0;if(auto binding=source.properties.find("setinputtopitch");binding!=source.properties.end())value=input.value(binding->second);
+            if(ship()){
+                auto owner=graph.modelIndex.controlOwner(i);
+                if(occupied&&owner&&*owner==0&&!destroyed(0)){
+                    auto binding=source.properties.find("setinputtopitch");
+                    float sampled=binding==source.properties.end()?0:trackInput.value(binding->second);
+                    auto* a=armorFor(i);shipWingInputs[i]=a&&a->critical?float(.2*double(sampled)):sampled;
+                }
+                // Wing overrides message dispatch and does not clear sampled
+                // input on exit. A later actual zero input centers the rudder.
+                value=shipWingInputs[i];
+            }
+            node.relative=wing->second.inputUpdate(node.parent->worldTransform(),source.relative,1.f/30,value);changed=true;
+        }else if(auto rotation=aircraftRotations.find(i);rotation!=aircraftRotations.end()) {
+            V3 values={0,0,0};const char* keys[]={"setinputtoyaw","setinputtopitch","setinputtoroll"};
+            for(unsigned axis=0;axis<3;++axis)if(auto binding=source.properties.find(keys[axis]);binding!=source.properties.end())values[axis]=input.value(binding->second);
+            node.relative=rotation->second.update(values,1.f/30,body.linear.velocity);changed=rotation->second.changed;
+        }else if(auto turret=turrets.find(i);turret!=turrets.end()){
+            auto pose=turret->second.update(1.f/30,body.linear.velocity);changed=turret->second.changed;
+            if(changed)node.relative=pose;
+        }
+        if(changed)node.updatePoseFlags(0x00500020);
+    }
+    if(mask&Floating)floaters.at(i).normalUpdate(1.f/30,node.parent!=nullptr);
+    if(mask&Camera)updateCameraNode(i,1.f/30);
+    if(mask&Grip){
+        auto& r=responses.at(i);
+        if(r.grip&8)r.grip=occupied?10:9;
+    }
+}
+void PassiveVehiclePhysics::integrate(bool driver) {
+    demand(!driver||aircraft()||stationary()||tracked()||ship()||engineLessPlayerObject(),"Passive vehicle controls are not connected");
+    if(driver)integratePlayer(0);
+    else if(!removed())graph.visitWorldPhysics(std::nullopt,[&](size_t i){integrateNode(i);});
+}
+void PassiveVehiclePhysics::integratePlayer(size_t owner) {
+    if(removed())return;
+    for(auto i:graph.playerPhysicsOrder(owner))if(!(graph.nodes[i]->object.flags&1))integrateNode(i);
+}
+void PassiveVehiclePhysics::integrateNode(size_t i) {
+    constexpr float dt=1.f/30;auto& root=graph.nodes.front()->object;
+    if(importedHelicopter&&i==0){stepImportedHelicopter(dt);nodeSleepiness[0]=body.sleepiness;return;}
+    if(importedFighter&&i==0){stepImportedFighter(dt);nodeSleepiness[0]=body.sleepiness;return;}
+    if(importedTruck&&i==0){stepImportedTruck(dt);nodeSleepiness[0]=body.sleepiness;return;}
+    auto apply=[&](const PassiveVehicleForce& f){if(stationary())return;if(f.wake)body.sleepiness=parameters.framesBeforeSleep;
+        if(f.apply){
+            // PointPhysicsNode0x38750 adds linear acceleration and ignores the
+            // application point. Its angular setters/adders are no-ops.
+            if(pointRoot())body.linear.acceleration+=f.acceleration;
+            else body.angular.addAcceleration(body.linear,f.point-root.worldPosition(),f.acceleration);
+        }};
+    auto& node=graph.nodes[i]->object;
+    if(springs.count(i)) {
+        auto force=springs.at(i).update(node.parent->worldTransform(),root.worldPosition(),node.worldPosition(),parameters.gravity,dt);
+        nodeSleepiness[i]=body.sleepiness;
+        if(!body.sleeping()) {
+            node.relative=matrix_identity_float4x4;node.relative.columns[3].xyz=springs.at(i).rest;node.updatePoseFlags(0x00500020);
+            if(pointRoot())body.linear.acceleration+=force.acceleration;
+            else body.angular.addAcceleration(body.linear,force.arm,force.acceleration);
+        }
+    }else if(wings.count(i)) {
+        nodeSleepiness[i]=body.sleepiness;
+        apply(wings.at(i).physics(root.worldTransform(),node.parent->worldTransform(),graph.model.nodes[i].relative,
+            node.relativeTransform().columns[3].xyz,body.linear.velocity,body.angular.velocity,parameters.gravity,terrain.waterLevelAt(node.worldPosition()),parameters.wind));
+    }else if(auto it=floaters.find(i);it!=floaters.end()) {
+        apply(floaterForce(i,it->second));
+        nodeSleepiness[i]=body.sleepiness;
+    }else if(graph.model.nodes[i].type=="engine") {
+        nodeSleepiness[i]=body.sleepiness;
+        if(auto e=aircraftEngines.find(i);e!=aircraftEngines.end()) {
+            // PhysicsEngine does not wake a negatively disabled root.
+            body.engineWake(e->second.state.rpm,parameters.framesBeforeSleep);
+            auto force=e->second.physics(node.worldTransform(),body.linear.velocity,terrain.waterLevelAt(node.worldPosition()));force.wake=false;
+            if(!propellerStep)apply(force);
+            else if(e==aircraftEngines.begin()){
+                auto replacement=propellerStep(*this,sampledPropellerInput,e->second.state.running,terrain.waterLevelAt(node.worldPosition()),dt);
+                if(replacement)for(const auto& contribution:*replacement)apply(contribution);
+                else {setPropellerFactory({});apply(force);}
+            }
+        }else if(auto e=rocketEngines.find(i);e!=rocketEngines.end()) {
+            body.engineWake(e->second.state.rpm,parameters.framesBeforeSleep);
+            auto force=e->second.physics(node.worldTransform(),body.linear.velocity,terrain.waterLevelAt(node.worldPosition()));force.wake=false;apply(force);
+        }else if(auto e=trackedEngines.find(i);e!=trackedEngines.end()) {
+            // c_ETTank has no propeller force. PhysicsEngine's common
+            // wake branch runs before its non-propeller early return.
+            body.engineWake(e->second.drive.rpm,parameters.framesBeforeSleep);
+        }else if(auto e=shipEngines.find(i);e!=shipEngines.end()) {
+            body.engineWake(e->second.state.rpm,parameters.framesBeforeSleep);
+            auto force=e->second.physics(node.worldTransform(),body.linear.velocity,terrain.waterLevelAt(node.worldPosition()));force.wake=false;apply(force);
+        }else if(auto e=torpedoEngines.find(i);e!=torpedoEngines.end()) {
+            body.engineWake(e->second.state.rpm,parameters.framesBeforeSleep);
+            auto force=e->second.physics(node.worldTransform(),body.linear.velocity,terrain.waterLevelAt(node.worldPosition()));force.wake=false;apply(force);
+        }
+        // PhysicsEngine's visual branch follows force and underwater RPM
+        // changes, only for plane/ship engines. It has no sleep/running gate.
+        if(aircraftEngines.count(i)||rocketEngines.count(i)||shipEngines.count(i)||torpedoEngines.count(i))engineVisuals.update(i,engineState(i).rpm);
+    }else if(i==0) {
+        if(pointRoot()){
+            body.linear.position=root.worldPosition();
+            originalPointPhysicsStep(body.linear,dt,parameters.gravity,parameters.gravityModifier,
+                parameters.wind,parameters.drag,parameters.mass,root.boundingRadius(graph.context),parameters.immersion);
+            root.setPhysicsPosition(body.linear.position);
+            // PointPhysicsNode has no rotation integrator or sleep gate.
+            body.angular.velocity=body.angular.acceleration=V3{0,0,0};
+            return;
+        }
+        integrateRoot(dt);
+        nodeSleepiness[i]=body.sleepiness;
+    }else nodeSleepiness[i]=body.sleepiness;
+}
+void PassiveVehiclePhysics::integrateWorldRemainder(size_t owner) {
+    if(!removed())graph.visitWorldPhysics(owner,[&](size_t i){integrateNode(i);});
+}
+void PassiveVehiclePhysics::gatherWorldRemainder(size_t owner) {
+    if(!removed())graph.visitWorldResponses(owner, [&](size_t i){gatherNode(i,nodeSleepiness[i],terrain,materials);});
+}
+void PassiveVehiclePhysics::solveWorldRemainder(size_t owner) {
+    if(!removed())graph.visitWorldResponses(owner, [&](size_t i){solve(i);});
+}
+void PassiveVehiclePhysics::gatherWorld() {
+    if(!removed())graph.visitWorldResponses(std::nullopt, [&](size_t i){gatherNode(i,nodeSleepiness[i],terrain,materials);});
+}
+void PassiveVehiclePhysics::solveWorld() {
+    if(!removed())graph.visitWorldResponses(std::nullopt, [&](size_t i){solve(i);});
+}
+void PassiveVehiclePhysics::solve(size_t i) {
+    if(auto* tracked=trackedWheelEngine(i))solveNode(i,materials,&tracked->drive,[tracked](float x){return tracked->differentialRPM(x);});
+    else solveNode(i,materials,wheelEngine(i));
+}
+void PassiveVehiclePhysics::collidePlayer(){
+    collidePlayerOwner(0);
+}
+void PassiveVehiclePhysics::collidePlayerOwner(size_t owner){
+    demand(aircraft()||stationary()||tracked()||ship()||engineLessPlayerObject(),"Passive vehicle has no local player provider");if(removed())return;
+    for(auto i:graph.playerCollisionOrder(owner)){gatherNode(i,nodeSleepiness[i],terrain,materials);solve(i);}
+}
+std::optional<float> PassiveVehiclePhysics::rotationSoundModifier(size_t node) const {
+    if(removed())return 0;
+    if(auto it=turrets.find(node);it!=turrets.end())return it->second.soundModifier();
+    return {};
+}
+bool PassiveVehiclePhysics::braking() const{
+    for(const auto& entry:trackedEngines)if(entry.second.drive.braking)return true;
+    for(const auto& entry:groundEngines)if(entry.second.braking)return true;
+    return false;
+}
+VehicleEngineState PassiveVehiclePhysics::engineState(size_t node) const {
+    demand(graph.model.nodes.at(node).type=="engine","Audio binding is not an engine component");
+    auto* a=armorFor(node);const bool enabled=!(a&&(a->critical||a->destroyed));
+    if(auto it=aircraftEngines.find(node);it!=aircraftEngines.end())return {it->second.state.running&&enabled,it->second.state.rpm};
+    if(auto it=rocketEngines.find(node);it!=rocketEngines.end())return {it->second.state.running&&enabled,it->second.state.rpm};
+    if(auto it=groundEngines.find(node);it!=groundEngines.end())return {it->second.running,it->second.rpm};
+    if(auto it=trackedEngines.find(node);it!=trackedEngines.end())return {it->second.drive.running&&enabled,it->second.drive.rpm};
+    if(auto it=shipEngines.find(node);it!=shipEngines.end())return {it->second.state.running&&enabled,it->second.state.rpm};
+    if(auto it=torpedoEngines.find(node);it!=torpedoEngines.end())return {it->second.state.running&&enabled,it->second.state.rpm};
+    throw std::runtime_error("Engine component lacks a physics provider");
+}
+VehicleTrackEngineState PassiveVehiclePhysics::trackEngineState(size_t node) const {
+    const auto& source=graph.model.nodes.at(node);demand(source.type=="animatedbundle","Track presentation requires an AnimatedBundle");
+    if(source.parent<0)return {};
+    const auto parent=size_t(source.parent);float x=graph.nodes[node]->object.relativeTransform().columns[3].x;
+    if(auto it=trackedEngines.find(parent);it!=trackedEngines.end())return {it->second.differentialRPM(x),it->second.drive.currentRatio()};
+    if(auto it=groundEngines.find(parent);it!=groundEngines.end())return {it->second.rpm,it->second.currentRatio()};
+    if(auto it=aircraftEngines.find(parent);it!=aircraftEngines.end())return {it->second.state.rpm,it->second.state.currentRatio()};
+    if(auto it=rocketEngines.find(parent);it!=rocketEngines.end())return {it->second.state.rpm,it->second.state.currentRatio()};
+    if(auto it=shipEngines.find(parent);it!=shipEngines.end())return {it->second.state.rpm,it->second.state.currentRatio()};
+    if(auto it=torpedoEngines.find(parent);it!=torpedoEngines.end())return {it->second.state.rpm,it->second.state.currentRatio()};
+    return {}; // Original absent/non-Engine immediate parent contributes zero.
+}
+void PassiveVehiclePhysics::criticalMessage(size_t armorIndex) {
+    auto& root=graph.nodes.front()->object;
+    for(auto& [i,e]:trackedEngines)if(armorFor(i)==armorFor(armorIndex)){e.drive.running=false;e.drive.disabled=true;}
+    for(auto& [i,e]:aircraftEngines)if(armorFor(i)==armorFor(armorIndex)){e.state.running=false;e.state.disabled=true;}
+    for(auto& [i,e]:rocketEngines)if(armorFor(i)==armorFor(armorIndex)){e.state.running=false;e.state.disabled=true;}
+    for(auto& [i,e]:shipEngines)if(armorFor(i)==armorFor(armorIndex)){e.state.running=false;e.state.disabled=true;e.clearInput();}
+    for(auto& [i,e]:torpedoEngines)if(armorFor(i)==armorFor(armorIndex)){e.state.running=false;e.state.disabled=true;}
+    for(auto& [i,f]:floaters)if(armorFor(i)==armorFor(armorIndex))f.startSinking(root.worldPosition(),graph.nodes[i]->object.worldPosition(),root.boundingRadius(graph.context));
+    for(auto& [i,w]:wings)if(armorFor(i)==armorFor(armorIndex))w.critical(graph.nodes[i]->object.worldPosition(),root.worldPosition(),root.boundingRadius(graph.context),armor.at(armorIndex).lastHitPlace);
+}
+}
