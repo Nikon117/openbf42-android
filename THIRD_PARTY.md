@@ -12,7 +12,7 @@ Bink video and audio. [android/build.py](android/build.py) obtains the
 and verifies its SHA-256 digest. The adapter and
 [build recipe](android/build_bink.sh) are included in this repository.
 The APK includes the license and notices under assets/FFmpeg. See the
-[build instructions](README.md#building-on-windows) for a local rebuild.
+[build instructions](docs/build.md#build-and-install) for a local rebuild.
 
 ## Upstream acknowledgments
 
