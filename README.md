@@ -1,6 +1,6 @@
 # OpenBF42 Android
 
-An independent Android port of [OpenBF42 Client](https://github.com/Toresu45/openbf42-client) for playing **Battlefield 1942** with bots. It uses the original game's menus, maps and mod files. The Android controls support touch, motion aiming, flight calibration and separate layouts for infantry, ground vehicles, fixed guns, aircraft and ships.
+An independent Android port of [OpenBF42 Client](https://github.com/Toresu45/openbf42-client) for playing **Battlefield 1942** with bots. It uses the original game's menus, maps and mod files. The Android controls support touch, motion aiming, flight calibration and separate layouts for infantry, ground vehicles, fixed guns, aircraft and ships. [BFNav](src/bfnav) handles bot navigation on land, at sea and in the air.
 
 **Online multiplayer has not been tested.** This Android build is designed for offline matches, including local co-op games with bots. It does not request internet access.
 
@@ -10,7 +10,9 @@ You need your own installed copy of Battlefield 1942. This repository contains t
 
 After building and installing the app, open **Singleplay → Instant Battle**. Hold the top left corner to open **Mobile Settings**, or tap **Setup** in the touch controls. Use **Flight → Set neutral** to calibrate the phone for flying, then tap **Save**.
 
-To add a mod, open **OpenBF42** in the Android Files app. This location already shows the `Mods` directory. Place the mod folder next to `bf1942`. Each mod must have its own `init.con` directly inside its folder. Restart the app and select the mod under **Custom Game → Activate**.
+To add a mod, open **OpenBF42** in the Android Files app. This location already shows the `Mods` directory. Place the mod folder next to `bf1942`. Each mod must have its own `init.con` directly inside its folder. For example, the Files app should show `OpenBF42/FH/init.con`. Restart the app and select the mod under **Custom Game → Activate**.
+
+On first launch the app extracts the base game from your locally built APK. The usual on-device directory is `Android/data/org.openbf42.mobile/files/OpenBF42/Mods/` under internal shared storage. If Android restricts direct access, use the **OpenBF42** entry in Files. It opens the same mod directory.
 
 ## Tested games and mods
 
@@ -42,7 +44,41 @@ Place the FH Fan Mappack 6 level archives in `Mods/FH/Archives/bf1942/levels/`. 
 - Set `ANDROID_HOME` to the Android SDK directory. Install SDK Platform 35, Build Tools 35.0.0, CMake 3.22.1 and NDK 27.2.12479018.
 - For APK packaging, put `ffmpeg` on the system path or install `imageio-ffmpeg`. The native build downloads and checks the FFmpeg 7.1.5 source separately. Set `OPENBF42_FFMPEG_SOURCE` to the original `ffmpeg-7.1.5.tar.xz` archive for an offline build.
 
-Run the following commands in PowerShell from the repository root. Select your game folder containing a supported PC executable, `Mods` and `Movies`.
+### Where to put the game files
+
+**Supply your own Windows installation of Battlefield 1942.** Keep it outside the source checkout. The game can be on any drive. Pass the directory that contains the executable, `Movies` and `Mods` to `--game`. For example, if the executable is `D:\Games\Battlefield 1942\BF1942.exe`, the value of `--game` is `D:\Games\Battlefield 1942`.
+
+Keep the original folder hierarchy. The build uses these files from the installation.
+
+```text
+<game-root>/
+├── BF1942.exe
+├── Movies/
+│   └── Intro.bik
+└── Mods/
+    └── bf1942/
+        ├── init.con
+        ├── lexiconAll.dat
+        ├── Archives/            (all .rfa files, including subfolders)
+        ├── Movies/
+        │   └── background.bik
+        ├── Music/               (original .bik tracks)
+        └── Settings/
+            ├── Default/         (original .con files)
+            ├── Profiles/
+            │   └── Default/     (original .con files)
+            ├── Default.con
+            ├── GeneralOptions.con
+            ├── ServerSettings.con
+            ├── Sound.con
+            └── VideoDefault.con
+```
+
+The build reads gameplay tables from a supported `BF1942.exe`, `BF1942.org` or `BF1942_w32ded.exe` in the game root. You need one matching executable for every build, including `--native-only`. The executable stays on your PC. A full APK build also needs the game data shown above. Expansions and community mods are optional and are installed separately on Android.
+
+### Build the app
+
+Open PowerShell in the source checkout, where `android/build.py` is located. At the prompt, paste the full path to your game root without surrounding quotes.
 
 ```powershell
 $game = Read-Host "Battlefield 1942 installation folder"
@@ -55,4 +91,4 @@ The local build writes a debug-signed APK to `build/android/OpenBF42-Android.apk
 
 ## License and credits
 
-Based on [OpenBF42 Client by Toresu45](https://github.com/Toresu45/openbf42-client/tree/64ef32c953b2c663564dc93999b3a2bd2d751e31). The Android port includes [BFNav](src/bfnav), which handles bot navigation across terrain, roads and waterways. The project is distributed under [GPL-3.0-or-later](LICENSE). See [third-party notices](THIRD_PARTY.md) for library and artwork credits. Game content and mods remain the property of their respective owners.
+Based on [OpenBF42 Client by Toresu45](https://github.com/Toresu45/openbf42-client/tree/64ef32c953b2c663564dc93999b3a2bd2d751e31). The project is distributed under [GPL-3.0-or-later](LICENSE). See [third-party notices](THIRD_PARTY.md) for library and artwork credits. Game content and mods remain the property of their respective owners.
