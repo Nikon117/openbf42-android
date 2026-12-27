@@ -27,7 +27,7 @@
 
 从 [GitHub Releases](https://github.com/Nikon117/openbf42-android/releases/latest) 下载同一版本的基础 APK 和源码 ZIP。基础 APK 未签名，需要先加入自己的电脑版游戏文件。
 
-1. 在 Windows 上安装 Python 3.10 或更高版本、JDK 17 或 21、Android SDK Build Tools 35.0.0 和 FFmpeg。确保命令行能运行 `python`、`java` 和 `keytool`。如果没有 FFmpeg，可运行 `python -m pip install imageio-ffmpeg`。如果 Android SDK 安装在自定义位置，请设置 `ANDROID_HOME`。
+1. 在 Windows 上安装 Python 3.10 或更高版本、JDK 17 或 21、Android SDK Build Tools 35.0.0 和 FFmpeg。确保命令行能运行 `python` 和 `java`。首次签名时，脚本会自动在 JDK 中查找 `keytool`。如果没有 FFmpeg，可运行 `python -m pip install imageio-ffmpeg`。如果 Android SDK 安装在自定义位置，请设置 `ANDROID_HOME`。
 2. 解压源码 ZIP，双击其中的 `tools\Package-APK.cmd`。先选基础 APK，再选包含 `Mods` 和 `Movies` 的[电脑版游戏目录](build.md#where-to-put-the-game-files)。
 3. 脚本会转换影音、打包并在本机签名。将生成的 `build\android\OpenBF42-Android.apk` 安装到手机，首次启动时等待解压完成。
 

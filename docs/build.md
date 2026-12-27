@@ -10,7 +10,7 @@ Both Windows build methods use only `Movies` and `Mods` from your Battlefield 19
 
 Download the base APK and the matching source ZIP from [Releases](https://github.com/Nikon117/openbf42-android/releases/latest). The APK includes the engine for both Android architectures.
 
-1. Install Python 3.10 or later, JDK 17 or 21, Android SDK Build Tools 35.0.0 and FFmpeg. Put `python`, `java` and `keytool` on your path. If you use a custom Android SDK location, set `ANDROID_HOME`. For FFmpeg you can also run `python -m pip install imageio-ffmpeg`.
+1. Install Python 3.10 or later, JDK 17 or 21, Android SDK Build Tools 35.0.0 and FFmpeg. Put `python` and `java` on your path. The script locates `keytool` in the JDK when it needs to create a signing key. If you use a custom Android SDK location, set `ANDROID_HOME`. For FFmpeg you can also run `python -m pip install imageio-ffmpeg`.
 2. Extract the source ZIP and double-click [Package-APK.cmd](../tools/Package-APK.cmd) in the `tools` folder. Select the unsigned APK, then the PC game folder containing `Mods` and `Movies`.
 3. The script converts media, builds the asset index and signs your personal APK. Install `build/android/OpenBF42-Android.apk`. Keep this file private because it contains your game files.
 
@@ -56,7 +56,7 @@ The APK uses the base game data above. You can [install expansions and mods](mod
 | Tool | What to install |
 | --- | --- |
 | Python | 3.10 or later |
-| Java | JDK 17 or 21 with `java`, `javac` and `keytool` on your path |
+| Java | JDK 17 or 21 with `java` and `javac` on your path |
 | Git and MSYS2 | Git for Windows and MSYS2 with `make`, `diffutils`, `tar`, `gawk` and `sed` |
 | Android SDK | SDK Platform 35, Build Tools 35.0.0, CMake 3.22.1 and NDK 27.2.12479018 |
 | FFmpeg | `ffmpeg` on your path or `python -m pip install imageio-ffmpeg` for APK packaging |

@@ -3,6 +3,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import subprocess
 import sys
 import zipfile
 from build import ROOT, OUT, TOOLS, NDK, PLATFORM, run
@@ -30,6 +31,27 @@ def media(src, dest):
             '-pix_fmt', 'yuv420p', '-crf', '19', '-c:a', 'aac', '-b:a', '160k')
     for path in (src/'Mods/bf1942/Music').glob('*.bik'):
         convert(path, path.stem.lower()+'.m4a', '-vn', '-c:a', 'aac', '-b:a', '160k')
+
+
+def find_keytool():
+    home = os.environ.get('JAVA_HOME')
+    if home and (Path(home)/'bin/keytool.exe').is_file():
+        return Path(home)/'bin/keytool.exe'
+    tool = shutil.which('keytool')
+    if tool:
+        return tool
+    # Oracle's Windows launcher can expose java and javac without keytool.
+    if shutil.which('java'):
+        settings = subprocess.run(['java', '-XshowSettings:properties', '-version'],
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  text=True, errors='replace')
+        for line in settings.stdout.splitlines():
+            name, _, value = line.partition('=')
+            if name.strip() == 'java.home':
+                tool = Path(value.strip())/'bin/keytool.exe'
+                if tool.is_file():
+                    return tool
+    sys.exit('Cannot find keytool. Set JAVA_HOME to your JDK 17 or 21 installation folder.')
 
 
 def game_files(game):
@@ -197,9 +219,7 @@ def sign_local(unsigned):
     keystore = Path.home()/'.android/debug.keystore'
     if not keystore.is_file():
         keystore.parent.mkdir(exist_ok=True)
-        jdk = os.environ.get('JAVA_HOME')
-        keytool = Path(jdk)/'bin/keytool.exe' if jdk else 'keytool'
-        run(keytool,'-genkeypair','-keystore',keystore,'-storepass','android','-alias','androiddebugkey',
+        run(find_keytool(),'-genkeypair','-keystore',keystore,'-storepass','android','-alias','androiddebugkey',
             '-keypass','android','-dname','CN=Android Debug','-keyalg','RSA','-validity','10000')
     apk = OUT / 'OpenBF42-Android.apk'
     signer = ['java','-jar',TOOLS/'lib/apksigner.jar']
