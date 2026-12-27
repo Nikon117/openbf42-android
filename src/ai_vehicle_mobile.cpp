@@ -43,7 +43,8 @@ struct AiVehicleMotionPlugins::Impl {
     Impl(AiServerPlacedSpawnWorld& world,VehicleCollisionGraph& graph,const AiTemplateDefinition& root,
          std::shared_ptr<AiPhysicalTemplateState> physicalTemplate,const AiPathfindingSetup& nav,
          std::function<uint8_t()> sleepFrames,VehicleRootPhysics& body)
-        :physics(originalAiVehicleRootPhysics(world,graph,std::move(sleepFrames))),
+        :geometry([&graph](const ObjectNode& node){return graph.findIndex(node).has_value();}),
+         physics(originalAiVehicleRootPhysics(world,graph,std::move(sleepFrames))),
          physical(graph.nodes.front()->object,physicalTemplate,{&geometry,&graph.context,
              [&world](ObjectNode& object){return world.directArmor(object);},
              [this](ObjectNode&){return &physics;},[this](ObjectNode&){return &physics;}}),

@@ -18,6 +18,76 @@ if(argc>6&&std::string(argv[6]).rfind("hud=",0)==0){
         std::ofstream(std::string(argv[1])+"/"+id+".bmp",std::ios::binary).write("BM",2).write((char*)header,sizeof(header)).write((char*)pixels.data(),bytes);
     };
 
+    if(target=="kitdrops"){
+        // Exercise the actual death callbacks and Android world pass. A Kit
+        // can remain in the pickup grid without drawing a single pixel.
+        phase="kit/death";
+        SoldierPlayerOwner* bot=nullptr;
+        for(int n=0;n<1250;++n){
+            tick();
+            if(!w.playerState().alive||w.driving())continue;
+            if(!g->bots)break;
+            for(size_t b=0;b<g->bots->botCount();++b){
+                auto& owner=g->bots->bot(b);
+                if(owner.player.alive&&owner.soldier()&&!owner.soldier()->seated()&&owner.hand.kitRoot){
+                    bot=&owner;break;
+                }
+            }
+            if(bot)break;
+        }
+        demand(w.playerState().alive&&!w.driving()&&(!g->bots||bot),"Need on-foot Kit owners");
+        auto check=[&](SoldierPlayerOwner& owner){
+            const auto id=owner.hand.kitOwner;
+            auto* root=owner.hand.kitRoot;
+            auto* actor=owner.soldier();
+            demand(id&&root&&actor,"Missing equipped Kit");
+            const auto position=actor->state().object.worldPosition();
+            if(owner.bot)actor->damageAt(100000.f,position);
+            else w.damageSoldier(*actor,100000.f,position,{});
+            demand(!owner.player.alive&&!owner.hand.kitOwner,"Death did not release Kit");
+            auto drops=w.droppedSoldierKits();
+            auto found=std::find_if(drops.begin(),drops.end(),[&](const auto& d){return d.identity==id;});
+            demand(found!=drops.end()&&found->definition&&found->definition->worldGeometry,"Missing world Kit");
+            const auto& geo=*found->definition->worldGeometry;
+            demand(!geo.geometry.parts.empty(),"Choose a Kit with a pickup mesh for this test");
+            auto focus=originalTransformPoint(found->world,(geo.geometry.bounds.minimum+geo.geometry.bounds.maximum)*.5f*geo.scale);
+            auto sample=[&]{
+                render.render(display.w,display.h,0);
+                std::vector<uint32_t> pixels(256*256);
+                glReadPixels(display.w/2-128,display.h/2-128,256,256,GL_RGBA,GL_UNSIGNED_BYTE,pixels.data());
+                demand(glGetError()==GL_NO_ERROR,"Kit framebuffer read failed");
+                return pixels;
+            };
+            // Freeze the simulation and vary only the dropped root's disabled
+            // flag. Require repeatable differences, not moving background pixels.
+            auto visiblePixels=[&](V3 offset){
+                g->camera=originalRigidInverse(viewMatrix(focus+offset,focus));
+                auto visible=sample();
+                root->updateFlags(1);
+                auto hidden=sample();
+                root->updateFlags(0,1);
+                auto restored=sample();
+                unsigned changed=0;
+                for(size_t i=0;i<visible.size();++i)
+                    if(visible[i]==restored[i]&&visible[i]!=hidden[i])++changed;
+                return changed;
+            };
+            // A nearby vehicle or wall may occlude one side of the drop.
+            auto changed=visiblePixels(V3{.55f,1.35f,-.85f});
+            if(changed<=16)changed=visiblePixels(V3{-.55f,1.35f,.85f});
+            std::cout<<"DROP_PIXELS "<<(owner.bot?"bot":"player")<<" "<<found->definition->name
+                     <<" mesh="<<geo.mesh<<" pixels="<<changed<<std::endl;
+            return changed;
+        };
+        const auto localPixels=check(w.localPlayerOwner());
+        const auto botPixels=bot?check(*bot):0;
+        demand(localPixels>16&&(!bot||botPixels>16),"Dropped Kit did not render");
+        w.clearRoundKits();
+        demand(w.droppedSoldierKits().empty(),"Disabled Kits survived round cleanup");
+        render.render(display.w,display.h,0);
+        std::cout<<"KIT_DROPS_OK"<<std::endl;
+        return 0;
+    }
     if(target=="skyframes"){
         const float half=g->terrain.worldSize*.5f;
         const V3 eye={half,g->terrain.heightAt(half,half)+40.f,half};

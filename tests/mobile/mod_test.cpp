@@ -2,9 +2,10 @@
 #include "front.hpp"
 #include "game_ui.hpp"
 #include "camera.hpp"
+#include "soldier_kit_world.hpp"
 #define OPENBF42_AV_TEST
 #include "audio.hpp"
-#include "tests/seat_entry.hpp"
+#include "seat_entry.hpp"
 #include "ai_bot_runtime.hpp"
 #include "ai_bot_construction.hpp"
 #include "ai/tactics/ai_team_tactics.hpp"
@@ -686,8 +687,15 @@ int main(int argc,char** argv){
                 return before;
             };
             auto dropped=[&](uint64_t owner){
-                for(const auto& kit:w.droppedSoldierKits())if(kit.identity==owner)return kit.world.columns[3].xyz;
-                throw std::runtime_error("Dropped Kit not retained");
+                std::optional<V3> pos;
+                w.visitDroppedSoldierKits([&](const auto& kit){
+                    demand(kit.identity!=w.localPlayerOwner().hand.kitOwner,"Equipped Kit is also on the ground");
+                    if(kit.identity!=owner)return;
+                    demand(!pos,"Duplicate dropped Kit");
+                    pos=kit.world.columns[3].xyz;
+                });
+                demand(pos.has_value(),"Dropped Kit not retained");
+                return *pos;
             };
             for(auto i:candidates){
                 if(w.modelRemoved(i))throw std::runtime_error("Ground Kit disappeared");
@@ -700,6 +708,7 @@ int main(int argc,char** argv){
                 demand(w.localPlayerOwner().hand.kitOwner==prior,"Swapped Kit lost instance");
                 acquire(dropped(claimed),name);
                 demand(w.localPlayerOwner().hand.kitOwner==claimed,"Reacquired Kit lost instance");
+                (void)dropped(prior);
                 if(std::getenv("OB42_DEPLOY")){
                     auto& who=w.localPlayerOwner();
                     auto* carried=who.hand.inventory.get();
@@ -1052,7 +1061,8 @@ int main(int argc,char** argv){
                 behaviorTrace.observeSteering(*g,i+1);
             }
             g->finish(1.f/30);
-            if(!extended&&(!(mounted||!entryTarget.empty())||exited)&&(!respawn||respawnTick>=0)&&played>=60&&(!g->bots||(activeBots>0&&i>=int(firstSpawn)+120)))break;
+            // A scheduled casualty wave can outlast the local respawn check.
+            if(!extended&&!waveSetting&&(!(mounted||!entryTarget.empty())||exited)&&(!respawn||respawnTick>=0)&&played>=60&&(!g->bots||(activeBots>0&&i>=int(firstSpawn)+120)))break;
         }
         behaviorTrace.finish();
         if(waveSetting){

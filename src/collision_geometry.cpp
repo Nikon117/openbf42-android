@@ -146,14 +146,22 @@ MeshCollisionBinding::MeshCollisionBinding(const std::vector<CollisionMeshData>&
     vertices.selectedVertices=[&meshes,&selection]() ->const std::vector<CollisionVertex>*{
         auto* mesh=selectedCollisionMesh(meshes,selection);return mesh?&mesh->vertices:nullptr;
     };
-    faces.query=[this,&meshes,&selection,kind](const simd::float4x4& world,simd::float3 start,simd::float3 direction,uint32_t filter) {
-        auto m=selectedCollisionMesh(meshes,selection);
+    const auto query=[this,&meshes,kind](const simd::float4x4& world,simd::float3 start,simd::float3 direction,uint32_t filter,uint32_t lod) {
+        auto m=selectedCollisionMesh(meshes,lod);
         if(!m)return std::optional<CollisionMeshHit>{};
         if(kind==Kind::Tree) {
             demand(treeWorld.has_value(),"Tree collision cache is not established");
             return queryCollisionMeshWorld(*m,*treeWorld,start,direction,filter);
         }
         return queryCollisionMeshWorld(*m,world,start,direction,filter,standardScale);
+    };
+    faces.query=[query,&selection](const auto& world,auto start,auto direction,uint32_t filter){
+        return query(world,start,direction,filter,selection);
+    };
+    if(meshes.size()>1)faces.queryLod=[query,&meshes](const auto& world,auto start,auto direction,uint32_t filter,uint8_t request){
+        uint32_t lod=0;
+        selectResponseCollisionLod(uint32_t(meshes.size()),request,lod);
+        return query(world,start,direction,filter,lod);
     };
     geometry={&vertices,&faces};
 }

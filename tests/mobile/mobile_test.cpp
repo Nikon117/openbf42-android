@@ -4,7 +4,7 @@
 #include "camera.hpp"
 #include "collision_transform.hpp"
 #include "vehicle_entry.hpp"
-#include "tests/seat_entry.hpp"
+#include "seat_entry.hpp"
 #include <iomanip>
 #include <iostream>
 using namespace mobile;

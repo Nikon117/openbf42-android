@@ -36,10 +36,10 @@ simd::float4x4 originalKitDropPlacement(const simd::float4x4&,const KitDropQueri
 std::optional<KitDropSurface> originalKitDropObjectIntersection(
     simd::float3 start,simd::float3 delta,const GridSegmentResults&,
     CollisionTraversalContext&,const std::function<bool(ObjectNode&)>& isPlayerControlObject);
-// The same root-only segment traversal accepts other object predicates.
+// Other line queries keep using the current collision selection.
 std::optional<KitDropSurface> originalRootObjectIntersection(
     simd::float3 start,simd::float3 delta,const GridSegmentResults&,CollisionTraversalContext&,
-    const std::function<bool(ObjectNode&)>& accept);
+    const std::function<bool(ObjectNode&)>& accept,std::optional<uint8_t> collisionLod={});
 // Original ObjectManager sphere query with flag0x400, including its separate
 // child expansion, followed by findKitObject's strict nearest-origin test.
 // Culler bounds/predicate semantics decide range; do not add a center-distance

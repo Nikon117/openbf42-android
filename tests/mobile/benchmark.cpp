@@ -5,8 +5,8 @@
 #include "game_ui.hpp"
 #define OPENBF42_AV_TEST
 #include "audio.hpp"
-#include "tests/seat_entry.hpp"
-#include "tests/frame_visual_test.hpp"
+#include "seat_entry.hpp"
+#include "frame_visual_test.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <numeric>

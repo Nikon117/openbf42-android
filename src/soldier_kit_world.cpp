@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "soldier_kit_world.hpp"
 #include "soldier_kit_geometry.hpp"
+#include "collision_transform.hpp"
 #include "level_object_scripts.hpp"
 #include "console_arguments.hpp"
 #include "geometry_scale.hpp"
@@ -226,10 +227,14 @@ std::optional<KitDropSurface> originalKitDropObjectIntersection(V start,V delta,
     const GridSegmentResults& roots,CollisionTraversalContext& context,
     const std::function<bool(ObjectNode&)>& isPlayerControlObject) {
     demand(bool(isPlayerControlObject),"Missing Kit-drop PCO interface query");
-    return originalRootObjectIntersection(start,delta,roots,context,[&](ObjectNode& node){return !isPlayerControlObject(node);});
+    // Soldier contacts and the pickup grid hold separate mesh bindings.
+    // A coarse hull can omit a floor or hit the foundation underneath it.
+    return originalRootObjectIntersection(start,delta,roots,context,
+        [&](ObjectNode& node){return !isPlayerControlObject(node);},objectFaceCollisionLod(1,true));
 }
 std::optional<KitDropSurface> originalRootObjectIntersection(V start,V delta,
-    const GridSegmentResults& roots,CollisionTraversalContext& context,const std::function<bool(ObjectNode&)>& accept) {
+    const GridSegmentResults& roots,CollisionTraversalContext& context,const std::function<bool(ObjectNode&)>& accept,
+    std::optional<uint8_t> collisionLod) {
     finite(start);finite(delta);
     const float length=magnitude(delta);if(length==0)return {};
     const V direction=delta*(1.f/length);
@@ -258,7 +263,10 @@ std::optional<KitDropSurface> originalRootObjectIntersection(V start,V delta,
         for(uint32_t i=0;i<pieces;++i) {
             // ObjectManager's point+normal overload supplies collider argument0.
             // StandardMesh therefore retains its original material90 exclusion.
-            if(auto hit=geometry->faces->query(object.worldTransform(),position,step,0)) {
+            const auto& faces=*geometry->faces;
+            auto hit=collisionLod&&faces.queryLod?faces.queryLod(object.worldTransform(),position,step,0,*collisionLod)
+                                                :faces.query(object.worldTransform(),position,step,0);
+            if(hit) {
                 const V fromStart=hit->point-start;const float next=dot(fromStart,fromStart);
                 if(!selected||next<bestSquared){selected=KitDropSurface{hit->point,hit->normal,&object};bestSquared=next;}
                 break;

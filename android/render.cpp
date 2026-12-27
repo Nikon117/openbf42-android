@@ -6,6 +6,7 @@
 #include "attachment_visual.hpp"
 #include "camera.hpp"
 #include "player_render_view.hpp"
+#include "soldier_kit_world.hpp"
 #include "land_sea_controls.hpp"
 #include "menu_font.hpp"
 #include "collision_transform.hpp"
@@ -1093,6 +1094,17 @@ void Renderer::vehicles(int height){
     glFrontFace(GL_CW);glCullFace(GL_BACK);
     bool ownView=false,offsetView=false;
     ownParts.clear();
+    auto drawRigid=[this](const Mesh& geo,const M4& pose,V3 scale,int pass,const VisualBox* bounds){
+        const auto& box=bounds?*bounds:geometryBoxes.try_emplace(&geo,geo).first->second;
+        if(volume.intersects(box,pose,scale))mesh(geo,pose,scale,false,pass);
+    };
+    // Death and swaps leave independent roots in the shared pickup grid.
+    // Only the immutable mesh belongs to the match catalogue. Re-read the
+    // live transform each frame, even after the original soldier despawns.
+    w.visitDroppedSoldierKits([&](const SoldierDroppedKitVisual& drop){
+        const auto& geo=drop.definition->worldGeometry;
+        if(geo&&!geo->geometry.parts.empty())drawRigid(geo->geometry,drop.world,geo->scale,0,nullptr);
+    });
     auto drawNode=[&](const std::string& name,const M4& pose,V3 scale,int pass=0,const M4* cabin=nullptr,
                       size_t node=SIZE_MAX,const VehicleDrawNode* item=nullptr,bool instrument=false){
         const Mesh* geo=item?item->mesh:findVehicleMesh(name);
@@ -1107,9 +1119,7 @@ void Renderer::vehicles(int height){
             const bool foliage=!cabin&&name.size()>=3&&name.compare(name.size()-3,3,".tm")==0;
             ownParts.push_back({geo,pose,scale,cabin!=nullptr,foliage,false,node});return;
         }
-        const auto& box=item?*item->bounds:geometryBoxes.try_emplace(geo,*geo).first->second;
-        if(!volume.intersects(box,pose,scale))return;
-        mesh(*geo,pose,scale,false,pass);
+        drawRigid(*geo,pose,scale,pass,item?item->bounds:nullptr);
     };
     const auto driven=w.drivenModel();
     const auto occupiedNode=w.occupiedControlNode().value_or(SIZE_MAX);

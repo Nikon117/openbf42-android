@@ -14,12 +14,13 @@ ObjectNode* child(ObjectNode& object,CollisionTraversalContext& context){
     }return result;
 }
 GeometryBinding* find(ObjectNode& object,CollisionTraversalContext& context,
-    std::unordered_set<ObjectNode*>& visited,unsigned depth){
+    std::unordered_set<ObjectNode*>& visited,unsigned depth,const AiGeometryBindings* scope){
     demand(depth<256&&visited.insert(&object).second,"Native AI geometry guard: invalid hierarchy");
+    if(scope&&!scope->owns(object))return nullptr;
     if(object.geometry)return object.geometry;
     if(object.templateClass==playerControlTemplateClass)return nullptr;
     for(auto* next=child(object,context);next;next=next->sibling)
-        if(auto* geometry=find(*next,context,visited,depth+1))return geometry;
+        if(auto* geometry=find(*next,context,visited,depth+1,scope))return geometry;
     return nullptr;
 }
 }
@@ -31,11 +32,12 @@ void AiGeometryBindings::unbind(const GeometryBinding& geometry){bindings_.erase
 const AiGeometryOperations& AiGeometryBindings::operations(const GeometryBinding& geometry)const{
     const auto i=bindings_.find(&geometry);demand(i!=bindings_.end(),"AI geometry metadata is unresolved");return i->second;
 }
-GeometryBinding* originalAiFirstGeometry(ObjectNode& root,CollisionTraversalContext& context){
+GeometryBinding* originalAiFirstGeometry(ObjectNode& root,CollisionTraversalContext& context,const AiGeometryBindings* scope){
+    demand(!scope||scope->owns(root),"AI geometry queried outside its owning hierarchy");
     if(root.geometry)return root.geometry; // Root's class constraint is not queried.
     std::unordered_set<ObjectNode*> visited{&root};
     for(auto* next=child(root,context);next;next=next->sibling)
-        if(auto* geometry=find(*next,context,visited,1))return geometry;
+        if(auto* geometry=find(*next,context,visited,1,scope))return geometry;
     return nullptr;
 }
 std::vector<AiCoverPortal> originalAiCoverPortalData(const PortalMeshData& mesh){
@@ -98,7 +100,7 @@ void AiCoverTemplateState::initialize(ObjectNode& owner,const AiCoverServices& s
     validate();if(initialized_)return;
     polygon_.reset();
     demand(services.geometry&&services.traversal,"Cover initialization lacks actual geometry services");
-    auto* geometry=originalAiFirstGeometry(owner,*services.traversal);
+    auto* geometry=originalAiFirstGeometry(owner,*services.traversal,services.geometry);
     demand(geometry,"Cover initialization found no original first geometry");
     const auto& operations=services.geometry->operations(*geometry);
     demand(bool(operations.localBounds),"Cover geometry bounds provider is unresolved");

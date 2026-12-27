@@ -2,7 +2,8 @@
 #include "ai_vehicle_cover.hpp"
 #include "ai_server_spawn_selection.hpp"
 namespace bf {
-AiVehicleCoverGeometry::AiVehicleCoverGeometry(Vfs& assets,VehicleCollisionGraph& graph,AiVehiclePortalCache& cache){
+AiVehicleCoverGeometry::AiVehicleCoverGeometry(Vfs& assets,VehicleCollisionGraph& graph,AiVehiclePortalCache& cache)
+    :geometry_([&graph](const ObjectNode& node){return graph.findIndex(node).has_value();}){
     for(size_t i=0;i<graph.nodes.size();++i){
         auto& node=*graph.nodes[i];
         if(!node.object.geometry)continue;

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
-#include "../match.hpp"
+#include "match.hpp"
 #include <cstdio>
 #include <cstring>
 

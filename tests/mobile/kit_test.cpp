@@ -110,8 +110,8 @@ int main(int argc,char** argv){
             auto damage=DamageMaterials::load(data);
             // Isolate spawner lifecycle from UI and object obstructions.
             for(auto& [id,p]:weapons.projectiles)if(!p.model.spawnChildren.empty())try{
-                auto owner=std::find_if(weapons.weapons.begin(),weapons.weapons.end(),[&](auto& entry){
-                    return entry.second.handheld&&canonical(entry.second.projectile)==id;});
+                auto owner=std::find_if(weapons.weapons.begin(),weapons.weapons.end(),[&projectile=id](auto& entry){
+                    return entry.second.handheld&&canonical(entry.second.projectile)==projectile;});
                 if(owner==weapons.weapons.end())continue;
                 if(argc>4&&id.find(argv[4])==std::string::npos)continue;
                 double time=0;ParticleRandom rng;
@@ -247,9 +247,23 @@ int main(int argc,char** argv){
                 }
                 if(!k.items.empty()&&!retained->selectedItem())
                     throw std::runtime_error("No selected hand item, lower flags="+std::to_string(actor.lowerAnimation()?actor.lowerAnimation()->flags():0));
-                std::cout<<"KIT_OK "<<id<<" source="<<k.source<<" seed="<<seed<<" slots="<<k.items.size()
-                    <<" ground=1 retained=1 swimming="<<swimming<<" worn="<<worn.size()<<" selected="<<selected<<" recovered="<<retained->itemName()<<"\n";
+                const auto recovered=retained->itemName();
                 w.dropSoldierKit(false);
+                if(std::getenv("OB42_KIT_EXPIRY")){
+                    // Advance only the message clock. The first drop's timer
+                    // was canceled on pickup, the second must still expire.
+                    const auto due=std::ceil(30.*k.timeToLiveAfterDeath);
+                    for(unsigned n=0;n<due+3&&w.retainedSoldierKits();++n){
+                        clock+=1./30;
+                        w.weaponProjectiles().updateNormal(1.f/30,clock,clock);
+                        if(n+2<due)demand(w.retainedSoldierKits()==1,"Kit expired before its new deadline");
+                    }
+                    demand(!w.retainedSoldierKits()&&w.droppedSoldierKits().empty(),"Expired Kit remained in the world");
+                    w.pickupIndependentItem(owner);
+                    demand(!owner.hand.kitOwner,"Expired Kit was still available for pickup");
+                }
+                std::cout<<"KIT_OK "<<id<<" source="<<k.source<<" seed="<<seed<<" slots="<<k.items.size()
+                    <<" ground=1 retained=1 swimming="<<swimming<<" worn="<<worn.size()<<" selected="<<selected<<" recovered="<<recovered<<"\n";
                 ++runs;
             }catch(const std::exception& e){
                 std::cout<<"KIT_ERROR "<<id<<" source="<<k.source<<" seed="<<seed<<" "<<e.what()<<std::endl;

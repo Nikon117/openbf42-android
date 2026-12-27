@@ -19,7 +19,7 @@ struct AiObjectPhysical::Impl {
     std::map<uint32_t,Record> records;
     Impl(ObjectNode& o,std::shared_ptr<AiPhysicalTemplateState> p,AiObjectPhysicalServices s):object(o),shared(std::move(p)),services(std::move(s)){validate();}
     void validate()const{demand(shared&&shared->declaration&&shared->declaration->type=="Physical"&&shared->declaration->slot==1&&!shared->declaration->retired,"Generic Physical declaration is absent or retired");}
-    GeometryBinding* firstGeometry()const{demand(services.traversal,"Physical needs actual shared geometry traversal state");return originalAiFirstGeometry(object,*services.traversal);}
+    GeometryBinding* firstGeometry()const{demand(services.traversal,"Physical needs actual shared geometry traversal state");return originalAiFirstGeometry(object,*services.traversal,services.geometry);}
     GeometryBounds bounds(const GeometryBinding& geometry)const{demand(services.geometry,"Physical geometry interface binding is absent");return call(services.geometry->operations(geometry).localBounds);}
     GeometryBounds localBounds()const{auto* geometry=firstGeometry();demand(geometry,"Native guard: Physical bounding-box getter dereferences absent first geometry");return bounds(*geometry);}
     void initialize(){

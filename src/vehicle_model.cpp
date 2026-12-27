@@ -6,7 +6,7 @@
 #include "vehicle_model.hpp"
 #include "asset_spelling.hpp"
 #ifdef OPENBF42_COMPONENT_TEST
-#include "../android/vehicle_audit.hpp"
+#include "vehicle_audit.hpp"
 #include "terrain.hpp"
 #include <iostream>
 #endif

@@ -1305,10 +1305,15 @@ void JeepLiveWorld::clearRoundKits(){
 }
 void JeepLiveWorld::dropSoldierKit(bool controlledObjectDiffers){if(weapons)weapons->dropKit(localPlayerOwner(),controlledObjectDiffers,*weapons);}
 size_t JeepLiveWorld::retainedSoldierKits() const{return weapons?weapons->droppedKits.size():0;}
-std::vector<SoldierDroppedKitVisual> JeepLiveWorld::droppedSoldierKits() const {
-    std::vector<SoldierDroppedKitVisual> out;if(!weapons)return out;
+void JeepLiveWorld::visitDroppedSoldierKits(const std::function<void(const SoldierDroppedKitVisual&)>& visit) const {
+    if(!weapons)return;
     for(const auto& [owner,kit]:weapons->droppedKits)if(kit.root&&!(kit.root->flags&1))
-        out.push_back({owner,kit.inventory->kit(),kit.root->worldTransform()});
+        visit({owner,kit.inventory->kit(),kit.root->worldTransform()});
+}
+std::vector<SoldierDroppedKitVisual> JeepLiveWorld::droppedSoldierKits() const {
+    std::vector<SoldierDroppedKitVisual> out;
+    out.reserve(retainedSoldierKits());
+    visitDroppedSoldierKits([&](const SoldierDroppedKitVisual& kit){out.push_back(kit);});
     return out;
 }
 const std::vector<std::string>& JeepLiveWorld::soldierWeaponIcons() const {

@@ -235,7 +235,7 @@ static void checkTracers(Vfs& files,const ModOverlay& patch,const VehicleWeaponC
 }
 #include "vehicle_projection_test.inc"
 static void check(bool result){demand(result,"Animation script assertion failed");}
-#include "../tests/animation_script.hpp"
+#include "../animation_script.hpp"
 static void checkAnimations(Vfs& files){
     unsigned cases=0;
     animationScriptTests([&](const char* name,const auto& run){

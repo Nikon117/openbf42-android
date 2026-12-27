@@ -39,7 +39,7 @@ public final class MobileConfigTest {
             }
         }
         for(int mode:new int[]{GROUND,FIXED}){
-            for(int i:new int[]{CROUCH,PRONE,JUMP})check(!applies(mode,i,-1),"Stance button on vehicle");
+            for(int i:new int[]{CROUCH,PRONE,JUMP})check(!applies(mode,i,HAS_SEATS),"Stance button on ordinary vehicle");
             check(action(mode,ALT)==2,"Secondary action");
         }
         // The occupancy pattern can change while a finger is down.

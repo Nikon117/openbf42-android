@@ -177,6 +177,8 @@ public:
     void dropSoldierKit(bool controlledObjectDiffers);
     void clearRoundKits();
     size_t retainedSoldierKits() const;
+    // Read the current enabled roots without allocating a snapshot per frame.
+    void visitDroppedSoldierKits(const std::function<void(const SoldierDroppedKitVisual&)>&) const;
     std::vector<SoldierDroppedKitVisual> droppedSoldierKits() const;
     const std::vector<std::string>& soldierWeaponIcons() const;
     const SoldierInventory* soldierInventory() const;

@@ -16,7 +16,11 @@ struct AiGeometryOperations {
 };
 class AiGeometryBindings {
     std::map<const GeometryBinding*,AiGeometryOperations> bindings_;
+    std::function<bool(const ObjectNode&)> ownsNode_;
 public:
+    AiGeometryBindings()=default;
+    explicit AiGeometryBindings(std::function<bool(const ObjectNode&)> owns):ownsNode_(std::move(owns)){}
+    bool owns(const ObjectNode& node)const{return !ownsNode_||ownsNode_(node);}
     void bind(const GeometryBinding&,AiGeometryOperations);
     void unbind(const GeometryBinding&);
     const AiGeometryOperations& operations(const GeometryBinding&) const;
@@ -24,7 +28,9 @@ public:
 // BFEnvironment::getFirstGeometry: direct geometry first, then depth-first
 // selected children; geometry beats the PlayerControl subtree exclusion.
 // Uses original highest-LOD clear-to-false semantics and raw sibling order.
-GeometryBinding* originalAiFirstGeometry(ObjectNode&,CollisionTraversalContext&);
+// A vehicle can temporarily parent occupants or independent payloads.
+// Only visit branches owned by its geometry provider.
+GeometryBinding* originalAiFirstGeometry(ObjectNode&,CollisionTraversalContext&,const AiGeometryBindings* scope=nullptr);
 struct AiCoverPortal {
     simd::float3 center{},normal{};
     float extentR=0,extentL=0;

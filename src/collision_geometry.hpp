@@ -22,6 +22,10 @@ struct CollisionVertexInterface {
 struct CollisionFaceInterface {
     std::function<std::optional<CollisionMeshHit>(const simd::float4x4&,
         simd::float3,simd::float3,uint32_t)> query;
+    // Multi-LOD meshes can sample a particular response surface without
+    // changing the live selection shared by other objects of this template.
+    std::function<std::optional<CollisionMeshHit>(const simd::float4x4&,
+        simd::float3,simd::float3,uint32_t,uint8_t)> queryLod={};
 };
 struct SkeletalPose;
 struct GeometryBinding {
