@@ -4,12 +4,10 @@
 
 ## Installing a mod
 
-1. Start OpenBF42 once so it can unpack the base game, then close it.
-2. Open **OpenBF42** in the Android Files app. This entry already shows the contents of `Mods`.
-3. Copy the mod folder alongside `bf1942`. Check that `init.con` sits directly inside the new folder, as in `OpenBF42/FH/init.con`.
+1. Start OpenBF42 once, wait for the game files to unpack, then close it.
+2. In internal storage, open `Android/data/org.openbf42.mobile/files/OpenBF42/` and enter `Mods`. If you can't browse `Android/data`, look for the **OpenBF42** shortcut in the sidebar of Android’s system file picker. It opens `Mods` directly.
+3. Copy the entire mod folder alongside `bf1942`. For Forgotten Hope, check that `init.con` is at `Android/data/org.openbf42.mobile/files/OpenBF42/Mods/FH/init.con`.
 4. Restart the app, open **Custom Game**, select the mod and tap **Activate**.
-
-If you use a file manager with direct access to shared storage, the same directory is usually at `Android/data/org.openbf42.mobile/files/OpenBF42/Mods/`. Use the Files entry if Android restricts access.
 
 ## Tested games and mods
 
@@ -30,16 +28,17 @@ The base game and both official expansions, **The Road to Rome** (`XPack1`) and 
 
 ## FHSW single-player support
 
-Install **Forgotten Hope 0.7** and **FH Fan Mappack 6** before activating **FHSW 0.81**. Some FHSW levels contain only changes to an FH map and rely on the original terrain. Put the mappack level archives in the FH folder. In the Files app the layout should look like this.
+Install **Forgotten Hope 0.7** and **FH Fan Mappack 6** before activating **FHSW 0.81**. Some FHSW levels contain only changes to an FH map and rely on the original terrain. Put the mappack level archives in `FH/Archives/bf1942/levels/`. The example below shows the folders in internal storage.
 
 ```text
-OpenBF42/
-├── bf1942/
-├── FH/
-│   ├── init.con
-│   └── Archives/bf1942/levels/    (FH Fan Mappack 6 .rfa files)
-└── FHSW/
-    └── init.con
+Android/data/org.openbf42.mobile/files/OpenBF42/
+└── Mods/
+    ├── bf1942/
+    ├── FH/
+    │   ├── init.con
+    │   └── Archives/bf1942/levels/    (FH Fan Mappack 6 .rfa files)
+    └── FHSW/
+        └── init.con
 ```
 
 The [FHSW compatibility module](../android/compat/fhsw.cpp) loads only when FHSW is active. It resolves missing or conflicting AI references for vehicles and gun crews, matches navigation data to vehicle classes and connects map-specific kits, seats and sights to their templates.

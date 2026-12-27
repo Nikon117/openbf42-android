@@ -31,7 +31,7 @@ Use **Edit layout** to customize the controls for infantry, ground vehicles, fix
 
 Both official expansions and [ten community mods](docs/mods.md#tested-games-and-mods) have been tested on selected maps. [FHSW 0.81](docs/mods.md#fhsw-single-player-support) has dedicated single-player support for vehicle crews, weapons and navigation.
 
-To [install a mod](docs/mods.md), open **OpenBF42** in Android’s Files app and copy the mod folder next to `bf1942`. Restart the game and select **Custom Game → Activate**.
+To [install a mod](docs/mods.md), copy its folder next to `bf1942` in `Android/data/org.openbf42.mobile/files/OpenBF42/Mods/`. Restart the game and select **Custom Game → Activate**.
 
 [BFNav](src/bfnav) guides bots on land, at sea and in the air. You can play local co-op with bots. **Online multiplayer is untested.** The app does not request internet access.
 

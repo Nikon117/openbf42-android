@@ -51,7 +51,10 @@ python android/build.py --abi arm64-v8a
 
 ## 安装模组
 
-首次启动后，在安卓的“文件”应用中打开 **OpenBF42**。这里直接显示 `Mods` 目录的内容。把模组文件夹放在 `bf1942` 旁边，例如 `OpenBF42/FH/init.con`。重启游戏，在 **Custom Game** 中选中模组并点 **Activate**。
+1. 首次启动游戏，等资源解压完成后退出。
+2. 在手机内部存储中打开游戏根目录 `Android/data/org.openbf42.mobile/files/OpenBF42/`，再进入 `Mods`。如果系统“文件”应用的侧栏有 **OpenBF42** 快捷入口，点开就会直接进入 `Mods`。
+3. 把整个模组文件夹复制到与 `bf1942` 同级的位置。以 Forgotten Hope 为例，复制后应能找到 `Android/data/org.openbf42.mobile/files/OpenBF42/Mods/FH/init.con`。
+4. 重启游戏，在 **Custom Game** 中选中模组并点 **Activate**。
 
 已在部分地图上测试两部官方资料片和[十个社区模组](mods.md#tested-games-and-mods)。[FHSW 0.81 单人兼容模块](../android/compat/fhsw.cpp) 仅在启用 FHSW 时加载，处理载具、炮组的 AI 引用及寻路数据，保留原有 RFA 文件。请先安装 FH 0.7 和 FH Fan Mappack 6，详见[模组前置要求](mods.md#fhsw-single-player-support)。
 
