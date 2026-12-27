@@ -7,7 +7,7 @@
 <p align="center">
   <a href="docs/build.md"><strong>Build</strong></a> ·
   <a href="docs/mods.md">Mods</a> ·
-  <a href="https://github.com/Nikon117/openbf42-android/releases/tag/v1.0.0">v1.0.0</a> ·
+  <a href="https://github.com/Nikon117/openbf42-android/releases/tag/v1.0.1">v1.0.1</a> ·
   <a href="docs/zh-CN.md">简体中文</a>
 </p>
 
@@ -17,7 +17,7 @@
 
 ## Your first match
 
-1. [Build the APK on Windows](docs/build.md) and install it on your device. The first launch unpacks your PC game files.
+1. [Add your PC game files to the base APK](docs/build.md#use-the-unsigned-base-apk) or [build from source](docs/build.md#build-and-install). Install the signed APK on your device.
 2. Choose **Singleplay → Instant Battle** in the original menu and pick a map.
 3. Tap **Setup** in a match or hold the top-left corner to open **Mobile Settings**.
 
@@ -27,7 +27,7 @@ Use **Edit layout** to customize the controls for infantry, ground vehicles, fix
 
 ## Maps, mods and bots
 
-Both official expansions and [nine community mods](docs/mods.md#tested-games-and-mods) have been tested on selected maps. [FHSW 0.81](docs/mods.md#fhsw-single-player-support) has dedicated single-player support for vehicle crews, weapons and navigation.
+Both official expansions and [ten community mods](docs/mods.md#tested-games-and-mods) have been tested on selected maps. [FHSW 0.81](docs/mods.md#fhsw-single-player-support) has dedicated single-player support for vehicle crews, weapons and navigation.
 
 To [install a mod](docs/mods.md), open **OpenBF42** in Android’s Files app and copy the mod folder next to `bf1942`. Restart the game and select **Custom Game → Activate**.
 

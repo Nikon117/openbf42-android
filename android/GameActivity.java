@@ -380,6 +380,25 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                 total+=Long.parseLong(item[1]);files.add(item);
             }
         }
+        // A base APK can be populated before signing without regenerating
+        // the manifests. Use the ZIP directory, without scanning file contents.
+        if(files.isEmpty()){
+            String prefix="assets/Game/";
+            try(java.util.zip.ZipFile apk=new java.util.zip.ZipFile(getApplicationInfo().sourceDir)){
+                java.util.Enumeration<? extends java.util.zip.ZipEntry> entries=apk.entries();
+                while(entries.hasMoreElements()){
+                    java.util.zip.ZipEntry entry=entries.nextElement();
+                    if(entry.isDirectory()||!entry.getName().startsWith(prefix))continue;
+                    String path=entry.getName().substring(prefix.length());
+                    if(path.isEmpty()||path.contains("..")||path.startsWith("/")||path.indexOf('\\')>=0)
+                        throw new IOException("Bad game asset path");
+                    files.add(new String[]{Long.toString(entry.getCrc()),Long.toString(entry.getSize()),path});
+                    total+=entry.getSize();
+                }
+            }
+            if(files.isEmpty()&&!new File(game,"Mods/bf1942/init.con").isFile())
+                throw new IOException("Add your Battlefield 1942 files with tools/Package-APK.cmd before installing.");
+        }
         long done=0,last=0;
         byte[] buf=new byte[256*1024];
         android.content.SharedPreferences prefs=getSharedPreferences("game-files-v3",0);

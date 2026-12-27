@@ -5,9 +5,9 @@
 <p align="center">用自己的《战地 1942》电脑版游戏文件，在安卓设备上与 Bot 离线对战。</p>
 
 <p align="center">
-  <a href="#在-windows-上构建"><strong>构建</strong></a> ·
+  <a href="#使用基础-apk"><strong>使用基础 APK</strong></a> ·
   <a href="#安装模组">模组</a> ·
-  <a href="https://github.com/Nikon117/openbf42-android/releases/tag/v1.0.0">v1.0.0</a> ·
+  <a href="https://github.com/Nikon117/openbf42-android/releases/tag/v1.0.1">v1.0.1</a> ·
   <a href="../README.md">English</a>
 </p>
 
@@ -22,6 +22,16 @@
 对局中点 **Setup** 或长按屏幕左上角，打开手机设置。**Edit layout** 可以分别调整步兵、地面载具、固定武器、飞机和舰船的按键位置、大小与透明度。使用体感飞行时，横握手机，保持舒适的角度，点 **Flight → Set neutral**，校准完成后点 **Save**。
 
 ![英文手机设置界面，左侧为摇杆、陀螺仪和辅助瞄准，右侧为分场景灵敏度和开火振动](images/controls.png)
+
+## 使用基础 APK
+
+从 [GitHub Releases](https://github.com/Nikon117/openbf42-android/releases/latest) 下载同一版本的基础 APK 和源码 ZIP。基础 APK 未签名，需要先加入自己的电脑版游戏文件。
+
+1. 在 Windows 上安装 Python 3.10 或更高版本、JDK 17 或 21、Android SDK Build Tools 35.0.0 和 FFmpeg。确保命令行能运行 `python`、`java` 和 `keytool`。如果没有 FFmpeg，可运行 `python -m pip install imageio-ffmpeg`。如果 Android SDK 安装在自定义位置，请设置 `ANDROID_HOME`。
+2. 解压源码 ZIP，双击其中的 `tools\Package-APK.cmd`。先选基础 APK，再选包含 `Mods` 和 `Movies` 的[电脑版游戏目录](build.md#where-to-put-the-game-files)。
+3. 脚本会转换影音、打包并在本机签名。将生成的 `build\android\OpenBF42-Android.apk` 安装到手机，首次启动时等待解压完成。
+
+基础 APK 已包含 AI 和后坐力参数，无需处理游戏可执行文件。生成的个人安装包包含游戏资源，请仅供自用。
 
 ## 在 Windows 上构建
 
@@ -40,7 +50,7 @@ python android/build.py --game "$game" --abi arm64-v8a
 
 首次启动后，在安卓的“文件”应用中打开 **OpenBF42**。这里直接显示 `Mods` 目录的内容。把模组文件夹放在 `bf1942` 旁边，例如 `OpenBF42/FH/init.con`。重启游戏，在 **Custom Game** 中选中模组并点 **Activate**。
 
-已在部分地图上测试两部官方资料片和[九个社区模组](mods.md#tested-games-and-mods)。[FHSW 0.81 单人兼容模块](../android/compat/fhsw.cpp) 仅在启用 FHSW 时加载，处理载具、炮组的 AI 引用及寻路数据，保留原有 RFA 文件。请先安装 FH 0.7 和 FH Fan Mappack 6，详见[模组前置要求](mods.md#fhsw-single-player-support)。
+已在部分地图上测试两部官方资料片和[十个社区模组](mods.md#tested-games-and-mods)。[FHSW 0.81 单人兼容模块](../android/compat/fhsw.cpp) 仅在启用 FHSW 时加载，处理载具、炮组的 AI 引用及寻路数据，保留原有 RFA 文件。请先安装 FH 0.7 和 FH Fan Mappack 6，详见[模组前置要求](mods.md#fhsw-single-player-support)。
 
 **联机尚未测试。** 当前安卓应用用于本地对战，不申请联网权限。
 

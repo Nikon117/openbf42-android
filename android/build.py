@@ -13,7 +13,8 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parent
 OUT = ROOT.parent / 'build/android'
-SDK = Path(os.environ.get('ANDROID_HOME') or os.environ['ANDROID_SDK_ROOT'])
+SDK = Path(os.getenv('ANDROID_HOME') or os.getenv('ANDROID_SDK_ROOT')
+           or Path.home()/'AppData/Local/Android/Sdk')
 NDK = Path(os.getenv('ANDROID_NDK_HOME', SDK / 'ndk/27.2.12479018'))
 CMAKE = SDK / 'cmake/3.22.1/bin'
 TOOLS = SDK / 'build-tools/35.0.0'
@@ -139,21 +140,54 @@ def native(abi, tables, jobs):
     run(CMAKE/'ninja.exe', '-C', dest, '-j', jobs, '-k', '12', 'openbf42')
 
 
+def choose_base_files(apk, game):
+    if apk and game:
+        return Path(apk), game
+    from tkinter import Tk, filedialog
+    dialog = Tk()
+    dialog.withdraw()
+    try:
+        if not apk:
+            apk = filedialog.askopenfilename(parent=dialog, title='Select the unsigned OpenBF42 base APK',
+                                             filetypes=[('Android package', '*.apk')])
+        if apk and not game:
+            game = filedialog.askdirectory(parent=dialog, title='Select your Battlefield 1942 installation folder',
+                                           mustexist=True)
+    finally:
+        dialog.destroy()
+    if not apk or not game:
+        sys.exit('Packaging cancelled.')
+    return Path(apk), Path(game)
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--game', type=Path, default=ROOT.parent.parent)
+    parser.add_argument('--game', type=Path)
     parser.add_argument('--abi', choices=ABIS+['both'], default='both')
     parser.add_argument('--jobs', type=int, default=min(os.cpu_count() or 4, 14))
-    parser.add_argument('--native-only', action='store_true')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--native-only', action='store_true')
+    mode.add_argument('--unsigned-base', action='store_true',
+                      help='Build the engine with empty game folders and skip APK signing')
+    mode.add_argument('--base-apk', nargs='?', const='', metavar='APK',
+                      help='Package and sign a release APK locally. Pick omitted paths in a dialog.')
     parser.add_argument('--reuse-content', action='store_true',help='Reuse the same local game data for incremental builds')
     args = parser.parse_args()
+    if args.reuse_content and (args.unsigned_base or args.base_apk is not None):
+        parser.error('--reuse-content only applies to local source builds')
+    if args.base_apk is not None:
+        from package_apk import complete_base
+        apk, game = choose_base_files(args.base_apk, args.game)
+        complete_base(apk, game)
+        return
     abis = ABIS if args.abi == 'both' else [args.abi]
-    tables = verified_tables(args.game)
+    game = args.game or ROOT.parent.parent
+    tables = verified_tables(game)
     for abi in abis:
         native(abi, tables, args.jobs)
     if not args.native_only:
         from package_apk import package
-        package(args.game, abis, not args.reuse_content)
+        package(game, abis, not args.reuse_content, unsigned_base=args.unsigned_base)
 
 
 if __name__ == '__main__':

@@ -13,13 +13,14 @@ If you use a file manager with direct access to shared storage, the same directo
 
 ## Tested games and mods
 
-The base game and both official expansions, **The Road to Rome** (`XPack1`) and **Secret Weapons of WWII** (`XPack2`), have been tested. The following nine community mods were tested on selected maps. Coverage varies by map and mode. Online multiplayer is untested.
+The base game and both official expansions, **The Road to Rome** (`XPack1`) and **Secret Weapons of WWII** (`XPack2`), have been tested. The following ten community mods were tested on selected maps. Coverage varies by map and mode. Online multiplayer is untested.
 
 | Mod | Folder | Additional content |
 | --- | --- | --- |
 | Forgotten Hope 0.7 | `FH` | — |
 | Forgotten Hope Secret Weapon (FHSW) 0.81 | `FHSW` | FH 0.7 and FH Fan Mappack 6 |
 | Desert Combat 0.7 | `DesertCombat` | — |
+| Desert Combat Final | `DC_Final` | Desert Combat 0.7 |
 | Battlegroup42 1.8 | `battlegroup42` | — |
 | Battlefield 1918 3.4b | `bf1918` | — |
 | Battlefield 1917–1922 (Russian Civil War) 1.1 | `bf1919` | Battlefield 1918 |
