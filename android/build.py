@@ -2,14 +2,13 @@
 """Build an offline Android client using the SDK, NDK, JDK and Python 3."""
 import argparse
 import hashlib
+import math
 import os
 from pathlib import Path
-import re
 import shutil
 import struct
 import subprocess
 import sys
-import zipfile
 
 ROOT = Path(__file__).resolve().parent
 OUT = ROOT.parent / 'build/android'
@@ -82,46 +81,38 @@ def bink(abi, jobs):
         env=codec_environment(cache, shell, abi))
 
 
-def read_curve(data, pos):
-    # This mirrors x86Curve in src/retail_ai_curves.cpp. Only table data
-    # matching the engine's SHA-256 fingerprint is accepted.
-    result = []
-    for i in range(101):
-        if data[pos] == 0xa1:
-            pos += 5
-        elif data[pos:pos+2] in [b'\x8b\x0d', b'\x8b\x15']:
-            pos += 6
-        if data[pos:pos+2] == b'\x83\xc4':
-            pos += 3
-        if data[pos] != 0xc7 or data[pos+1] & 63 > 2 or data[pos+1] >= 192:
-            raise ValueError()
-        count = (0, 1, 4)[data[pos+1] >> 6]
-        pos += 2
-        if int.from_bytes(data[pos:pos+count], 'little') != 4*i:
-            raise ValueError()
-        pos += count
-        result.append(struct.unpack_from('<I', data, pos)[0])
-        pos += 4
-    return result
+def gameplay_tables():
+    # Use single precision at the original sampling boundaries. In particular,
+    # the steering curve is rounded to float *before* its six-digit sampling.
+    def f32(x):
+        return struct.unpack('>f', struct.pack('>f', x))[0]
 
+    def sample(x):
+        return f32(float(format(x, '.6g')))
 
-def verified_tables(game):
-    for name in ['BF1942.exe', 'BF1942.org', 'BF1942_w32ded.exe']:
-        path = game / name
-        if not path.is_file():
-            continue
-        data = path.read_bytes()
-        for start, off in [(0x3a0e4f, 0x5581e8), (0x3a0c2f, 0x5581e8),
-                           (0x269bff, 0x3377e8), (0x269adf, 0x3377e8)]:
-            try:
-                words = sum((read_curve(data, start - delta) for delta in (0, 0x670, 0xcc0)), [])
-                words.extend(struct.unpack_from('<30I', data, off))
-            except (ValueError, IndexError, struct.error):
-                continue
-            if hashlib.sha256(struct.pack('>333I', *words)).hexdigest() == 'f604bb754c2d2799be1e6887d709fe3a801c77681e932058a29fab1b724ce6b1':
-                print('Verified game tables from', path, flush=True)
-                return ',\n'.join('0x%08xU' % word for word in words)
-    sys.exit('A supported BF1942 executable is needed to verify the gameplay tables.')
+    # Percentile inputs. Steering has fixed endpoints and a sigmoid interior.
+    steering = [0.0] + [
+        sample(f32(1.02 / (1.0 + math.exp(0.09 * (50 - i))) - 0.01))
+        for i in range(1, 100)
+    ] + [1.0]
+    preparation = [sample((i / 100.0) ** 6) for i in range(101)]
+    # Sample the two branches before normalizing by the last value.
+    decline = [sample(0.02778 * i if i <= 18 else 1.05 - 10.0 / i) for i in range(101)]
+    declining = [v / decline[-1] for v in decline]
+
+    # Recoil weights in hundredths. Return and climb share the negative tail.
+    tail = [-1, -3, -5, -7, -10, -13, -16, -20]
+    recoil_return = [0, 2, 3, 5, 7, 9, 12, 12, 9, 7, 5, 3, 1] + tail
+    recoil_climb = [0] + tail
+
+    # Keep the same canonical fingerprint as the desktop loader. Reject any
+    # rounding or layout change before compiling either Android ABI.
+    data = struct.pack('>101f101f101f21f9f', *steering, *preparation, *declining,
+                       *(v / 100.0 for v in recoil_return + recoil_climb))
+    expected = 'f604bb754c2d2799be1e6887d709fe3a801c77681e932058a29fab1b724ce6b1'
+    if hashlib.sha256(data).hexdigest() != expected:
+        sys.exit('Internal AI and recoil table verification failed.')
+    return ',\n'.join('0x%08xU' % value for value in struct.unpack('>333I', data))
 
 
 def native(abi, tables, jobs):
@@ -140,33 +131,37 @@ def native(abi, tables, jobs):
     run(CMAKE/'ninja.exe', '-C', dest, '-j', jobs, '-k', '12', 'openbf42')
 
 
-def choose_base_files(apk, game):
-    if apk and game:
-        return Path(apk), game
+def choose_package_files(game, apk=None):
+    # --base-apk with no value requests the APK picker. A source build
+    # passes None and only needs the game directory.
+    if game and apk != '':
+        return game, Path(apk) if apk else None
     from tkinter import Tk, filedialog
     dialog = Tk()
     dialog.withdraw()
     try:
-        if not apk:
+        if apk == '':
             apk = filedialog.askopenfilename(parent=dialog, title='Select the unsigned OpenBF42 base APK',
                                              filetypes=[('Android package', '*.apk')])
-        if apk and not game:
-            game = filedialog.askdirectory(parent=dialog, title='Select your Battlefield 1942 installation folder',
+            if not apk:
+                sys.exit('Packaging cancelled.')
+        if not game:
+            game = filedialog.askdirectory(parent=dialog, title='Select the folder containing Movies and Mods',
                                            mustexist=True)
+            if not game:
+                sys.exit('Packaging cancelled.')
     finally:
         dialog.destroy()
-    if not apk or not game:
-        sys.exit('Packaging cancelled.')
-    return Path(apk), Path(game)
+    return Path(game), Path(apk) if apk else None
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--game', type=Path)
+    parser.add_argument('--game', type=Path, help='Folder containing Movies and Mods for a personal APK')
     parser.add_argument('--abi', choices=ABIS+['both'], default='both')
     parser.add_argument('--jobs', type=int, default=min(os.cpu_count() or 4, 14))
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument('--native-only', action='store_true')
+    mode.add_argument('--native-only', action='store_true', help='Build the engine without game files')
     mode.add_argument('--unsigned-base', action='store_true',
                       help='Build the engine with empty game folders and skip APK signing')
     mode.add_argument('--base-apk', nargs='?', const='', metavar='APK',
@@ -177,12 +172,19 @@ def main():
         parser.error('--reuse-content only applies to local source builds')
     if args.base_apk is not None:
         from package_apk import complete_base
-        apk, game = choose_base_files(args.base_apk, args.game)
+        game, apk = choose_package_files(args.game, args.base_apk)
         complete_base(apk, game)
         return
+    game = args.game
+    cached = args.reuse_content and (OUT/'content.zip').is_file()
+    if not (args.native_only or args.unsigned_base or cached):
+        from package_apk import game_files
+        if not game and all((ROOT.parent.parent/d).is_dir() for d in ('Movies', 'Mods')):
+            game = ROOT.parent.parent
+        game, _ = choose_package_files(game)
+        game_files(game)  # Fail before compiling if the selected folder is incomplete.
     abis = ABIS if args.abi == 'both' else [args.abi]
-    game = args.game or ROOT.parent.parent
-    tables = verified_tables(game)
+    tables = gameplay_tables()
     for abi in abis:
         native(abi, tables, args.jobs)
     if not args.native_only:

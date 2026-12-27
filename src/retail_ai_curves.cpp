@@ -136,12 +136,13 @@ RetailGameplayTables load(const fs::path& data){
     for(const auto& path:paths){
         if(!readTables(path,raw))continue;
 #else
-// The Android build extracts and verifies the same 333 words on the host.
-// No copy of the retail executable needs to be installed on the phone.
+// Android generates these curves from the engine's formulas at build time.
+// Deduce the length so an incomplete initializer cannot be zero-padded.
 RetailGameplayTables load(const fs::path&){
-    constexpr Words raw={
+    constexpr auto raw=std::array{
 #include "retail_words.inc"
     };
+    static_assert(raw.size()==wordCount && sizeof(raw[0])==sizeof(uint32_t));
     {
 #endif
         RetailGameplayTables tables;

@@ -37,14 +37,17 @@
 
 手机需运行 Android 8.0 或更高版本。请先按[构建指南](build.md)准备 Python、JDK、MSYS2 和 Android 工具链。保留电脑版游戏的[原始目录结构](build.md#where-to-put-the-game-files)，把游戏文件放在源码目录之外。
 
-在源码根目录打开 PowerShell，运行以下命令。看到提示后，输入包含 `BF1942.exe`、`Movies` 和 `Mods` 的游戏目录，例如 `D:\Games\Battlefield 1942`，无需加引号。
+从源码制作个人安装包也只需电脑版的 `Movies` 和 `Mods` 两个文件夹。AI 和后坐力参数由构建脚本按公式生成并校验，无需提供游戏程序。
+
+在源码根目录打开 PowerShell，运行下面的命令，选择包含这两个文件夹的上级目录。如果它们与源码文件夹同级，脚本会自动使用它们。
 
 ```powershell
-$game = Read-Host "Battlefield 1942 installation folder"
-python android/build.py --game "$game" --abi arm64-v8a
+python android/build.py --abi arm64-v8a
 ```
 
-生成的 `build/android/OpenBF42-Android.apk` 包含你本机的游戏资源，请仅供自用。使用 x86-64 模拟器时，将 `arm64-v8a` 改成 `x86_64`。
+也可在命令末尾加上 `--game "D:\Games\Battlefield 1942"` 指定目录。使用 x86-64 模拟器时，将 `arm64-v8a` 改成 `x86_64`。生成的 `build/android/OpenBF42-Android.apk` 包含游戏资源，请仅供自用。
+
+只编译引擎可加 `--native-only`。制作支持两种架构的未签名基础包，可运行 `python android/build.py --unsigned-base`。这两种方式都无需游戏文件。
 
 ## 安装模组
 

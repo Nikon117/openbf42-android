@@ -17,6 +17,8 @@
 
 ## Your first match
 
+You only need the [`Movies` and `Mods` folders](docs/build.md#where-to-put-the-game-files) from your PC game.
+
 1. [Add your PC game files to the base APK](docs/build.md#use-the-unsigned-base-apk) or [build from source](docs/build.md#build-and-install). Install the signed APK on your device.
 2. Choose **Singleplay → Instant Battle** in the original menu and pick a map.
 3. Tap **Setup** in a match or hold the top-left corner to open **Mobile Settings**.

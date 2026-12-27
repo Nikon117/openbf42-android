@@ -4,7 +4,7 @@
 #include <filesystem>
 
 namespace bf {
-// Shared across levels and mods. The original game executable is read only as data.
+// Shared across levels and mods. Android builds generate the tables from formulas.
 struct RetailGameplayTables {
     std::array<float,101> steering{},preparation{},declining{};
     std::array<float,21> recoilReturn{};

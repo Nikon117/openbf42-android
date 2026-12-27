@@ -32,18 +32,31 @@ def media(src, dest):
         convert(path, path.stem.lower()+'.m4a', '-vn', '-c:a', 'aac', '-b:a', '160k')
 
 
+def game_files(game):
+    mod = game / 'Mods/bf1942'
+    files = [mod/'init.con', mod/'lexiconAll.dat', mod/'Settings/VideoDefault.con']
+    settings = [mod/'Settings'/p for p in ('ServerSettings.con', 'Default.con', 'GeneralOptions.con', 'Sound.con')]
+    required = [game/'Movies/Intro.bik', mod/'Movies/background.bik', *files, *settings]
+    missing = [p.relative_to(game).as_posix() for p in required if not p.is_file()]
+    archives = sorted((mod/'Archives').rglob('*.rfa'))
+    if not archives:
+        missing.append('Mods/bf1942/Archives/*.rfa')
+    if missing:
+        sys.exit('Select the folder containing Movies and Mods. Missing files in ' + str(game)
+                 + '\n  ' + '\n  '.join(missing))
+    files += archives
+    for folder in ('Default', 'Profiles/Default'):
+        files += sorted((mod/'Settings'/folder).rglob('*.con'))
+    return files + settings
+
+
 def content(game, bundle=None):
     # Only data needed by the original menus and local matches. Do not copy
     # Windows binaries, keys, writable player profiles or server passwords.
     game = game.resolve()
+    files = game_files(game)
     converted = OUT/'media'
     media(game, converted)
-    mod = game / 'Mods/bf1942'
-    files = [mod/'init.con', mod/'lexiconAll.dat', mod/'Settings/VideoDefault.con']
-    files += sorted((mod/'Archives').rglob('*.rfa'))
-    for root in ('Default', 'Profiles/Default'):
-        files += sorted((mod/'Settings'/root).rglob('*.con'))
-    files += [mod/'Settings'/p for p in ['ServerSettings.con','Default.con','GeneralOptions.con','Sound.con']]
     bundle = bundle or OUT/'content.zip'
     index = []
     with zipfile.ZipFile(bundle,'w',compression=zipfile.ZIP_STORED) as z:
@@ -151,8 +164,6 @@ def package(game, abis, refresh, unsigned_base=False):
 def complete_base(base, game):
     if not base.is_file() or not zipfile.is_zipfile(base):
         sys.exit('Select the unsigned OpenBF42 base APK from GitHub Releases.')
-    if not (game/'Mods/bf1942/init.con').is_file() or not (game/'Movies/Intro.bik').is_file():
-        sys.exit('Select the Battlefield 1942 folder containing Mods and Movies.')
     if not (TOOLS/'zipalign.exe').is_file() or not (TOOLS/'lib/apksigner.jar').is_file():
         sys.exit('Install Android SDK Build Tools 35.0.0 and set ANDROID_HOME to your Android SDK folder.')
     if not shutil.which('java'):
