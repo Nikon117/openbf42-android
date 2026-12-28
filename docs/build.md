@@ -8,7 +8,7 @@ Both Windows build methods use only `Movies` and `Mods` from your Battlefield 19
 
 ## Use the unsigned base APK
 
-Download the base APK and the matching source ZIP from [Releases](https://github.com/Nikon117/openbf42-android/releases/latest). The APK includes the engine for both Android architectures.
+Download the unsigned base APK and the matching source ZIP from [Releases](https://github.com/Nikon117/openbf42-android/releases/latest). The APK includes the engine for both Android architectures.
 
 1. Install Python 3.10 or later, JDK 17 or 21, Android SDK Build Tools 35.0.0 and FFmpeg. Put `python` and `java` on your path. The script locates `keytool` in the JDK when it needs to create a signing key. If you use a custom Android SDK location, set `ANDROID_HOME`. For FFmpeg you can also run `python -m pip install imageio-ffmpeg`.
 2. Extract the source ZIP and double-click [Package-APK.cmd](../tools/Package-APK.cmd) in the `tools` folder. Select the unsigned APK, then the PC game folder containing `Mods` and `Movies`.

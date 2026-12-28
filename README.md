@@ -19,8 +19,8 @@
 
 You only need the [`Movies` and `Mods` folders](docs/build.md#where-to-put-the-game-files) from your PC game.
 
-1. [Add your PC game files to the base APK](docs/build.md#use-the-unsigned-base-apk) or [build from source](docs/build.md#build-and-install). Install the signed APK on your device.
-2. Choose **Singleplay → Instant Battle** in the original menu and pick a map.
+1. Install the [debug-signed APK](https://github.com/Nikon117/openbf42-android/releases/download/v1.0.2/OpenBF42-Android-v1.0.2-base-debug-signed.apk). Open it once, close it, then copy both folders into `Android/data/org.openbf42.mobile/files/OpenBF42/`.
+2. Reopen the game, choose **Singleplay → Instant Battle** in the original menu and pick a map.
 3. Tap **Setup** in a match or hold the top-left corner to open **Mobile Settings**.
 
 Use **Edit layout** to customize the controls for infantry, ground vehicles, fixed guns, aircraft and ships. For gyro flight, hold your phone sideways at a comfortable angle, tap **Flight → Set neutral** and wait for calibration to finish before tapping **Save**.

@@ -17,7 +17,7 @@
 
 ## 开始对局
 
-首次启动时，应用会自动解压原版游戏资源。在原版菜单中选择 **Singleplay → Instant Battle**，即可开始人机对战。[BFNav](../src/bfnav) 负责步兵、车辆、舰船和飞机的寻路。
+安装 [Debug 签名版 APK](https://github.com/Nikon117/openbf42-android/releases/download/v1.0.2/OpenBF42-Android-v1.0.2-base-debug-signed.apk)，打开一次后关闭游戏。把电脑版的 `Mods` 和 `Movies` 文件夹复制到 `Android/data/org.openbf42.mobile/files/OpenBF42/`，再打开游戏。选择 **Singleplay → Instant Battle**，即可开始人机对战。[BFNav](../src/bfnav) 负责步兵、车辆、舰船和飞机的寻路。
 
 对局中点 **Setup** 或长按屏幕左上角，打开手机设置。**Edit layout** 可以分别调整步兵、地面载具、固定武器、飞机和舰船的按键位置、大小与透明度。使用体感飞行时，横握手机，保持舒适的角度，点 **Flight → Set neutral**，校准完成后点 **Save**。
 
@@ -25,7 +25,7 @@
 
 ## 使用基础 APK
 
-从 [GitHub Releases](https://github.com/Nikon117/openbf42-android/releases/latest) 下载同一版本的基础 APK 和源码 ZIP。基础 APK 未签名，需要先加入自己的电脑版游戏文件。
+从 [GitHub Releases](https://github.com/Nikon117/openbf42-android/releases/latest) 下载同一版本的未签名基础 APK 和源码 ZIP，按以下步骤打包自己的电脑版游戏文件。
 
 1. 在 Windows 上安装 Python 3.10 或更高版本、JDK 17 或 21、Android SDK Build Tools 35.0.0 和 FFmpeg。确保命令行能运行 `python` 和 `java`。首次签名时，脚本会自动在 JDK 中查找 `keytool`。如果没有 FFmpeg，可运行 `python -m pip install imageio-ffmpeg`。如果 Android SDK 安装在自定义位置，请设置 `ANDROID_HOME`。
 2. 解压源码 ZIP，双击其中的 `tools\Package-APK.cmd`。先选基础 APK，再选包含 `Mods` 和 `Movies` 的[电脑版游戏目录](build.md#where-to-put-the-game-files)。
@@ -51,7 +51,7 @@ python android/build.py --abi arm64-v8a
 
 ## 安装模组
 
-1. 首次启动游戏，等资源解压完成后退出。
+1. 确认原版游戏能正常启动后退出。
 2. 在手机内部存储中打开游戏根目录 `Android/data/org.openbf42.mobile/files/OpenBF42/`，再进入 `Mods`。如果系统“文件”应用的侧栏有 **OpenBF42** 快捷入口，点开就会直接进入 `Mods`。
 3. 把整个模组文件夹复制到与 `bf1942` 同级的位置。以 Forgotten Hope 为例，复制后应能找到 `Android/data/org.openbf42.mobile/files/OpenBF42/Mods/FH/init.con`。
 4. 重启游戏，在 **Custom Game** 中选中模组并点 **Activate**。

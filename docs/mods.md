@@ -4,7 +4,7 @@
 
 ## Installing a mod
 
-1. Start OpenBF42 once, wait for the game files to unpack, then close it.
+1. Make sure the base game starts, then close OpenBF42.
 2. In internal storage, open `Android/data/org.openbf42.mobile/files/OpenBF42/` and enter `Mods`. If you can't browse `Android/data`, look for the **OpenBF42** shortcut in the sidebar of Android’s system file picker. It opens `Mods` directly.
 3. Copy the entire mod folder alongside `bf1942`. For Forgotten Hope, check that `init.con` is at `Android/data/org.openbf42.mobile/files/OpenBF42/Mods/FH/init.con`.
 4. Restart the app, open **Custom Game**, select the mod and tap **Activate**.
