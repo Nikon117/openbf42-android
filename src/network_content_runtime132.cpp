@@ -27,7 +27,8 @@ NetworkContentRuntime132::NetworkContentRuntime132(Vfs& files,NetworkJoinContent
     if(files.levelPrefix()!=content_.levelPrefix)throw std::invalid_argument("Content runtime needs the selected mounted level");
     mode_=content_.level.gamePlayMode;
     console_.readProperty=[this](const std::string& name){
-        return LevelScriptMode{LevelScriptMode::Role::Client,mode_}.readProperty(name);
+        if(auto text=LevelScriptMode{LevelScriptMode::Role::Client,mode_}.readProperty(name))return text;
+        return files_.levelScriptMode.readProperty(name);
     };
     if(mode_==5)objectives_.emplace();
     console_.relativePaths=services_.relativePaths;console_.workingPath=services_.workingPath;

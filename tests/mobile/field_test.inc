@@ -8,16 +8,258 @@ if(argc>6&&std::string(argv[6]).rfind("hud=",0)==0){
         g->frame(1./30,keys);ui.update(1.f/30);g->finish(1.f/30);
     };
     auto photo=[&](std::string id){
-        if(target=="vehicleart"||(target=="parkart"&&id.rfind("seat",0)!=0&&id.rfind("chase",0)!=0&&id!="start")){render.render(display.w,display.h,0);glFinish();}
+        if(target=="scene"||target=="vehicleart"||(target=="parkart"&&id.rfind("seat",0)!=0&&id.rfind("chase",0)!=0&&id!="start")){render.render(display.w,display.h,0);glFinish();}
         else draw();
-        demand(glGetError()==GL_NO_ERROR,"HUD GL error");
-        int bytes=display.w*display.h*4;std::vector<uint8_t> pixels(bytes);
-        glReadPixels(0,0,display.w,display.h,GL_RGBA,GL_UNSIGNED_BYTE,pixels.data());
-        for(int i=0;i<bytes;i+=4)std::swap(pixels[i],pixels[i+2]);
-        uint32_t header[]={uint32_t(54+bytes),0,54,40,unsigned(display.w),unsigned(display.h),0x200001,0,unsigned(bytes),0,0,0,0};
-        std::ofstream(std::string(argv[1])+"/"+id+".bmp",std::ios::binary).write("BM",2).write((char*)header,sizeof(header)).write((char*)pixels.data(),bytes);
+        saveFrame(id);
     };
 
+    if(target=="effects"){
+        const auto list=std::getenv("OB42_EFFECTS");
+        demand(list&&g->particles&&w.weaponEvent,"Missing effects test input");
+        for(int i=0;i<1400&&!w.playerState().alive;++i)tick();
+        demand(w.playerState().alive,"Effect listener has not entered world");
+        for(int i=0;i<10;++i)tick();
+        auto audio=std::make_shared<Audio>(*g);audio->open(false);
+        for(auto& note:g->particleData.issues)std::cout<<"VISUAL_NOTE "<<note<<"\n";
+        g->particles->onVisualError([](auto& id,auto& what){std::cout<<"SKIP_VISUAL "<<id<<" "<<what<<std::endl;});
+        std::istringstream effects(list);std::vector<std::string> names;
+        for(std::string name;std::getline(effects,name,',');)names.push_back(name);
+        if(std::getenv("OB42_EFFECT_CATALOG")){
+            // Exercise declared roots in isolation. They need not be in the
+            // selected round's normal, deliberately bounded preload set.
+            const auto library=ParticleEffects::load(g->assets,g->vehicles,names);
+            GameplaySoundBank bank;
+            const auto sounds=VehicleEffectSounds::load(g->assets,g->vehicles,bank,{},names);
+            for(const auto& note:library.issues)std::cout<<"CATALOG_NOTE "<<note<<"\n";
+            for(const auto& note:sounds.issues)std::cout<<"SOUND_NOTE "<<note<<"\n";
+            if(std::getenv("OB42_EFFECT_CLOCK")){
+                // Exact binary steps reach zero. A short parent must bound its
+                // loop even when its former owner is immediately reused.
+                auto bindings=std::make_shared<VehicleModels::EffectBindings>();
+                auto& defs=bindings->definitions;
+                defs["lamp"].type="light";
+                defs["loop"]={"emitter",{{"template","lamp"},{"looping","1"},{"startatcreation","1"}}};
+                defs["short"]={"effectbundle",{{"timetolive","CRD_NONE/1/0/0"}},{{"loop"}}};
+                defs["wet"]=defs["short"];
+                defs["wet"].properties["mindistanceunderwatersurface"]="0";
+                defs["wet"].properties["maxdistanceunderwatersurface"]="2";
+                VehicleModels model;model.effectBindings=bindings;
+                const auto data=ParticleEffects::load(g->assets,model,{"short","wet"});
+                ParticleScene fx(data,77);fx.setWaterLevel(1);
+                Scene scene;scene.objects={{"short","effectbundle","",1,1,-1},
+                                           {"loop","emitter","",2,1,0},{"loop","emitter","",3,3,-1}};
+                fx.startScenery(scene);
+                fx.start(1,"short",matrix_identity_float4x4);fx.releaseOwner(1);
+                fx.start(1,"loop",matrix_identity_float4x4);fx.releaseOwner(1);
+                fx.start(2,"wet",matrix_identity_float4x4);
+                fx.update(.125f,9.82f);
+                demand(fx.activeEmitters()==4&&!fx.hasSource(1),"Owner release lost a finite effect or leaked a loop");
+                for(int step=1;step<10;++step)fx.update(.125f,9.82f);
+                demand(fx.activeEmitters()==1&&!fx.hasSource(2),"Finite effect survived its parent or stopped unrelated scenery");
+            }
+            ParticleScene probe(library,77);w.configureParticleObjects(probe);
+            probe.onVisualError([](auto& id,auto& what){std::cout<<"SKIP_VISUAL "<<id<<" "<<what<<std::endl;});
+            probe.setWaterLevel(g->terrain.waterLevel);
+            for(const auto& name:names){
+                auto pos=g->camera.columns[3].xyz+g->camera.columns[2].xyz*10.f;
+                pos.y=g->terrain.heightAt(pos.x,pos.z)+3;
+                const auto pose=placementTransform(pos,V3{});
+                bool live=false;size_t peak=0,objects=0;
+                std::set<std::string> layers;
+                for(int pass=0;pass<2;++pass){
+                    probe.reset();probe.start(1,name,pose,V3{3,0,2});
+                    live|=probe.hasSource(1);
+                    for(int frame=0;frame<45;++frame){
+                        probe.update(1.f/30,-14.73f);
+                        probe.integrateObjects(1.f/30,-14.73f);
+                        peak=std::max(peak,probe.activeParticles());
+                        objects=std::max(objects,probe.activeObjects());
+                        if(frame%5==0)for(const auto& mesh:probe.meshes()){
+                            demand(simd::all(simd::isfinite(mesh.world.columns[3].xyz)),"Invalid emitted mesh position");
+                            layers.insert(mesh.mesh);
+                            demand(simd::all(simd::isfinite(mesh.ambient)),"Invalid effect light");
+                            if(simd::any(mesh.ambient>V3{}))layers.insert("Light.setAmbient");
+                        }
+                        if(frame%5==0)for(auto& sprite:probe.sprites(g->camera)){
+                            layers.insert(sprite.texture);
+                            demand(simd::all(simd::isfinite(sprite.center)),"Nonfinite particle centre");
+                            for(const auto& xy:sprite.offsets)demand(std::isfinite(xy.x)&&std::isfinite(xy.y),"Nonfinite particle size");
+                            for(const auto& uv:sprite.uv)demand(std::isfinite(uv.x)&&std::isfinite(uv.y),"Nonfinite particle UV");
+                        }
+                    }
+                }
+                if(std::getenv("OB42_EFFECT_CLOCK")){
+                    // Identical simulation steps must have identical particle
+                    // lifetimes, even if the renderer skips or repeats a frame.
+                    auto trace=[&](unsigned cadence){
+                        ParticleScene fx(library,77);
+                        fx.start(1,name,pose,{});
+                        std::vector<size_t> counts;
+                        for(unsigned frame=0;frame<150;++frame){
+                            if(frame==15)fx.stop(1);
+                            fx.update(1.f/30,-14.73f);
+                            counts.push_back(fx.activeParticles());
+                            counts.push_back(fx.meshes().size());
+                            if(cadence&&frame%cadence==0)fx.sprites(g->camera);
+                        }
+                        return counts;
+                    };
+                    auto normal=trace(1),skipped=trace(7),paused=trace(0);
+                    const auto peak=*std::max_element(normal.begin(),normal.end());
+                    std::cout<<"CLOCK "<<name<<" peak="<<peak<<" full="<<normal[298]<<"/"<<normal.back()
+                             <<" skipped="<<skipped[298]<<"/"<<skipped.back()
+                             <<" no_draw="<<paused[298]<<"/"<<paused.back()<<std::endl;
+                    demand(peak>0&&normal==skipped&&normal==paused,"Draw cadence changed particle lifetime");
+                }
+                if(std::getenv("OB42_SOUND_POSE")){
+                    // Spin and translate a real effect bundle. Every child
+                    // must retain its placement, independently of the owner.
+                    auto original=std::move(g->effectSounds);g->effectSounds=sounds;
+                    auto play=std::move(w.weaponSound);auto move=std::move(g->moveSound);
+                    std::vector<GameplaySoundEvent> started;
+                    std::map<uint64_t,M4> moved;
+                    size_t stopped=0;
+                    w.weaponSound=[&](const GameplaySoundEvent& s){
+                        if(s.stop)++stopped;else started.push_back(s);
+                    };
+                    g->moveSound=[&](uint64_t owner,M4 p,std::optional<bool>){moved[owner]=p;};
+                    VehicleWeaponEvent ev;ev.owner=0xf043200000000105ULL;
+                    ev.effect=name;ev.world=pose;
+                    using Kind=VehicleWeaponEvent::Kind;
+                    ev.kind=Kind::ProjectileStart;w.weaponEvent(ev);
+                    ev.kind=Kind::ProjectileMove;
+                    ev.world=placementTransform(pos+V3{3,2,-8},V3{30,5,-13});w.weaponEvent(ev);
+                    const auto& defs=sounds.effect(name);
+                    float error=0;
+                    demand(!defs.empty()&&started.size()==defs.size(),"Missing nested sound source");
+                    for(size_t i=0;i<started.size();++i){
+                        const auto current=moved.at(started[i].owner);
+                        const auto expected=originalMatrixMultiply(defs[i].relative,ev.world);
+                        for(int a=0;a<4;++a)error=std::max(error,simd::length(current.columns[a].xyz-expected.columns[a].xyz));
+                    }
+                    ev.kind=Kind::ProjectileStop;ev.effect.clear();w.weaponEvent(ev);
+                    g->effectSounds=std::move(original);w.weaponSound=std::move(play);g->moveSound=std::move(move);
+                    std::cout<<"SOUND_POSE "<<name<<" sources="<<started.size()<<" stopped="<<stopped<<" error="<<error<<std::endl;
+                    demand(error<.001f&&stopped==started.size(),"Moving sound lost its local placement");
+                }
+                if(std::getenv("OB42_CHECK_GROUPED_SUPPLY")){
+                    auto fx=probe.emittedObjectWorld().lock();
+                    probe.reset();probe.start(1,name,pose,{});
+                    demand(fx&&fx->supplies.size()==2,"Expected both grouped supply depots");
+                    auto moved=pose;moved.columns[3].z+=8;
+                    probe.move(1,moved,{},0);
+                    for(int i=0;i<2;++i){
+                        const V3 p=fx->supplies[i]->object.worldPosition();
+                        demand(simd::length(p-moved.columns[3].xyz-V3{i?.5f:-.5f,0,0})<.001f,"Wrong supply placement");
+                    }
+                    for(int step=0;step<895;++step)probe.update(1.f/30,-14.73f);
+                    demand(fx->supplies.size()==2,"Grouped supply expired too early");
+                    for(int step=0;step<10;++step)probe.update(1.f/30,-14.73f);
+                    demand(fx->supplies.empty(),"Supply outlived its group");
+                    probe.start(2,name,pose,{});probe.stop(2);
+                    demand(fx->supplies.empty(),"Retired group retained its depots");
+                    std::cout<<"GROUPED_SUPPLY "<<name<<" children=2 moved=1 expired=1 cleared=1"<<std::endl;
+                }
+                if(std::getenv("OB42_CHECK_LOCAL_LIGHT")&&layers.count("Light.setAmbient")){
+                    bool lit=false;std::set<std::string> parts;
+                    probe.reset();probe.start(1,name,pose,{});
+                    probe.update(1.f/30,-14.73f);
+                    for(auto& mesh:probe.meshes())if(mesh.ambient.x>0&&mesh.ambient.y==0&&mesh.ambient.z==0)lit=true;
+                    for(auto& sprite:probe.sprites(g->camera))if(sprite.additive)parts.insert(sprite.texture);
+                    demand(lit&&parts.size()==2,"Incomplete light or flare stack");
+                    auto away=g->camera;
+                    away.columns[0]=-away.columns[0];away.columns[2]=-away.columns[2];
+                    demand(probe.sprites(away).empty(),"Flare behind viewer");
+                    for(int step=0;step<35;++step){probe.update(1.f/30,-14.73f);probe.sprites(g->camera);}
+                    demand(probe.sprites(g->camera).empty()&&!probe.hasSource(1)&&probe.meshes().empty(),"Stale light or flare");
+                    std::cout<<"LOCAL_LIGHT "<<name<<" parts="<<parts.size()<<" expired=1 behind=0"<<std::endl;
+                }
+                std::cout<<"LAYERS "<<name;
+                for(const auto& layer:layers)std::cout<<" "<<layer;
+                std::cout<<"\n";
+                std::cout<<"CATALOG "<<name<<" active="<<live<<" particles="<<peak
+                         <<" objects="<<objects<<" sounds="<<sounds.effect(name).size()<<std::endl;
+            }
+            probe.reset();
+            std::cout<<"PASS catalog "<<names.size()<<" effects"<<std::endl;
+            return 0;
+        }
+        const unsigned duration=std::getenv("OB42_DURATION")?std::stoul(std::getenv("OB42_DURATION")):450;
+        const auto center=g->camera.columns[3].xyz+g->camera.columns[2].xyz*7.f;
+        std::set<std::string> seen,heard;
+        size_t maxObjects=0,maxChild=0,maxParticles=0,maxMeshes=0;
+        for(unsigned frame=0;frame<duration;++frame){
+            if(frame%30==0&&frame/30<names.size()){
+                VehicleWeaponEvent e;e.kind=VehicleWeaponEvent::Kind::EndEffect;e.effect=names[frame/30];
+                V3 at=center+g->camera.columns[0].xyz*(float(frame/30%3)-1.f)*4.f;
+                // On bridges the terrain may be far below the listener.
+                if(std::getenv("OB42_EFFECT_LISTENER"))at=g->camera.columns[3].xyz+g->camera.columns[2].xyz*2.f;
+                else at.y=g->terrain.heightAt(at.x,at.z)+2;
+                e.world=placementTransform(at,V3{});
+                const auto id=g->serial+1;
+                w.weaponEvent(e);
+                std::cout<<"SPAWN_FX "<<e.effect<<" active="<<g->particles->hasSource(id)
+                         <<" sounds="<<g->effectSounds.effect(e.effect).size()<<std::endl;
+            }
+            tick();audio->update(1.f/30);
+            float pcm[3200]{};
+            for(auto& v:audio->checkVoices())if(v.owner>=(uint64_t(3)<<60)&&v.owner<(uint64_t(4)<<60)&&heard.insert(v.performance).second)
+                std::cout<<"CUE "<<frame<<" "<<v.performance<<" "<<v.recording<<std::endl;
+            audio->checkBlock(pcm,1600,48000);
+            for(float x:pcm)demand(std::isfinite(x),"Invalid effects PCM");
+            if(frame%6==1)draw();
+            size_t children=0;
+            for(auto& [key,src]:g->active)if(!key.first&&(key.second>>56)==0xf1)++children;
+            maxChild=std::max(maxChild,children);
+            maxObjects=std::max(maxObjects,g->particles->activeObjects());
+            maxParticles=std::max(maxParticles,g->particles->activeParticles());
+            auto models=g->particles->meshes();
+            maxMeshes=std::max(maxMeshes,models.size());
+            for(auto& m:models){
+                demand(simd::all(simd::isfinite(m.world.columns[3].xyz)),"Nonfinite emitted object");
+                if(seen.insert(m.mesh).second)std::cout<<"PROP "<<frame<<" "<<m.mesh<<std::endl;
+            }
+            if(frame+1==duration||frame%120==119)
+                std::cout<<"LIFE "<<frame<<" objects="<<g->particles->activeObjects()<<" children="<<children
+                         <<" particles="<<g->particles->activeParticles()<<" meshes="<<models.size()<<std::endl;
+        }
+        std::cout<<"PASS visual objects="<<maxObjects<<" children="<<maxChild<<" particles="<<maxParticles
+                 <<" meshes="<<maxMeshes<<" kinds="<<seen.size()<<" sounds="<<heard.size()<<std::endl;
+        return 0;
+    }
+    if(target=="scene"){
+        // Compare fixed poses and a sub-pixel camera translation. A plain
+        // geometry pass provides a reference for the instanced draw path.
+        const auto* coordinates=std::getenv("OB42_SCENE_EYE");
+        V3 eye=g->camera.columns[3].xyz;
+        if(coordinates){
+            std::istringstream input(coordinates);
+            float x,y,z;char sep;
+            demand(bool(input>>x>>sep>>y>>sep>>z),"Invalid test eye");
+            eye={x,y,z};
+        }
+        auto capture=[&](std::string id,V3 p,V3 aim){
+            g->camera=originalRigidInverse(viewMatrix(p,aim));
+            photo("qc"+id);
+            std::cout<<"SCENE "<<id<<" cells="<<render.terrainCells<<" objects="<<render.sceneInstances
+                     <<" calls="<<render.sceneCalls<<" eye="<<p.x<<"/"<<p.y<<"/"<<p.z<<std::endl;
+            demand(render.terrainCells>0,"No visible terrain");
+        };
+        for(int i=0;i<4;++i){
+            V3 d={float(i==1)-float(i==3),-.26f,float(i==0)-float(i==2)};
+            auto id=std::to_string(i);
+            render.enableSceneGpu(true);
+            capture(id,eye,eye+100.f*d);
+            if(std::getenv("OB42_SCENE_COMPARE")){
+                capture(id+"r",eye,eye+100.f*d);
+                render.enableSceneGpu(false);capture(id+"s",eye,eye+100.f*d);
+                render.enableSceneGpu(true);
+                const V3 shift={.004f,0,.004f};
+                capture(id+"m",eye+shift,eye+shift+100.f*d);
+            }
+        }
+        std::cout<<"PASS scene "<<map<<std::endl;return 0;
+    }
     if(target=="kitdrops"){
         // Exercise the actual death callbacks and Android world pass. A Kit
         // can remain in the pickup grid without drawing a single pixel.
@@ -965,6 +1207,30 @@ if(argc>6&&std::string(argv[6]).rfind("hud=",0)==0){
     }
     #include "attachment_test.inc"
     #include "hand_trace_test.inc"
+    if(target=="slots"){
+        auto* inv=w.soldierInventory();auto* menu=w.soldierWeaponSelection();
+        demand(inv&&menu&&inv->selectedItem(),"Missing live infantry items");
+        const auto* only=std::getenv("OB42_FIRE_SLOT");
+        unsigned confirmed=0;
+        for(const auto& [slot,item]:inv->items()){
+            if(slot<1||slot>8||(only&&slot!=std::stoi(only)))continue;
+            std::cout<<"SLOT "<<slot<<" "<<item->definition().name<<" count="<<menu->count<<std::endl;
+            demand(slot<=menu->count,"Item beyond authored strip");
+            const auto oldSerial=item->firearms().fireSerial();
+            for(int n=0;n<=menu->count&&(!menu->visible||menu->directSelection||menu->selected!=slot);++n)
+                tick(Controls::Next);
+            demand(menu->visible&&!menu->directSelection&&menu->selected==slot,"Could not browse to item");
+            draw();
+            tick(Controls::Fire);
+            demand(w.soldierInventory()==inv&&inv->selectedIndex()==slot,"Item not equipped");
+            demand(item->firearms().fireSerial()==oldSerial,"Selection fired a shot");
+            for(int n=0;n<32;++n)tick();
+            draw();
+            ++confirmed;
+        }
+        demand(confirmed>0,"No numbered items checked");
+        std::cout<<"PASS slots "<<confirmed<<" "<<inv->kit()->name<<std::endl;return 0;
+    }
     if(target=="stance"||target=="chain"||target=="poseaudit"){
         auto name=[&](){auto inv=w.soldierInventory();return inv?canonical(inv->itemName()):std::string();};
         auto* expected=std::getenv("OB42_ITEM");
@@ -1154,10 +1420,12 @@ if(argc>6&&std::string(argv[6]).rfind("hud=",0)==0){
     #include "buoyancy_test.inc"
     if(auto expected=std::getenv("OB42_ATTACHED_SOUND")){
         auto audio=std::make_shared<Audio>(*g);audio->open(false);
+        const auto range=std::getenv("OB42_SOUND_RANGE");
+        const auto distance=range?std::stof(range):30.f;
         unsigned active=0;float peak=0;
         for(int i=0;i<90;++i){
             keys={};g->frame(1./30,keys);
-            g->camera=w.modelWorld(id,0);g->camera.columns[3].z-=30;
+            g->camera=w.modelWorld(id,0);g->camera.columns[3].z-=distance;
             audio->update(1.f/30);
             bool heard=false;
             for(auto& voice:audio->checkVoices())if(voice.performance==expected&&voice.loop){
@@ -1176,6 +1444,45 @@ if(argc>6&&std::string(argv[6]).rfind("hud=",0)==0){
     }
     auto& graph=w.dynamics(id).graph;auto entry=testEntryDoor(graph);
     demand(bool(entry),"Missing seat entry");
+    if(const auto* cue=std::getenv("OB42_CONTROL_CUE")){
+        auto audio=std::make_shared<Audio>(*g);audio->open(false);
+        unsigned starts=0,heard=0;bool prior=false;
+        auto listen=[&](int input=0){
+            tick(input);audio->update(1.f/30);
+            bool active=false;
+            for(auto& v:audio->checkVoices())if(v.recording.find(cue)!=std::string::npos){
+                demand(w.drivenModel()==id,"Control sound outside its occupied station");
+                if(!prior&&!active)std::cout<<"CUE "<<w.frames()<<" "<<v.performance<<" "<<v.recording<<std::endl;
+                active=true;
+                heard+=std::max(std::abs(v.left),std::abs(v.right))>0;
+            }
+            if(active&&!prior)++starts;
+            prior=active;
+            float pcm[3200]{};audio->checkBlock(pcm,1600,48000);
+            for(float v:pcm)demand(std::isfinite(v),"Nonfinite station audio");
+        };
+        for(int turn=1;turn<=2;++turn){
+            auto pose=g->soldier->state().object.worldTransform();
+            pose.columns[3].xyz=graph.nodes[*entry]->object.worldPosition();
+            g->soldier->relocateLiving(pose);
+            for(int n=0;n<5;++n)listen();
+            for(int n=0;n<3&&!w.driving();++n){
+                listen(Controls::Use);
+                for(int j=0;j<5;++j)listen();
+            }
+            demand(w.drivenModel()==id,"Could not enter station for sound test");
+            for(int n=0;n<65;++n){
+                if(n==5)w.selectCamera(VehicleCameraCommand::Chase);
+                if(n==13)w.selectCamera(VehicleCameraCommand::Cockpit);
+                listen();
+            }
+            demand(starts==unsigned(turn)&&heard>0,"Station cue missing or repeated");
+            listen(Controls::Use);
+            for(int n=0;n<35;++n)listen();
+            demand(!w.driving(),"Could not leave station for sound test");
+        }
+        std::cout<<"PASS station "<<target<<" starts="<<starts<<" heard="<<heard<<std::endl;return 0;
+    }
     for(int a=0;a<4&&!w.driving();++a){
         auto pose=g->soldier->state().object.worldTransform();pose.columns[3].xyz=graph.nodes[*entry]->object.worldPosition();
         g->soldier->relocateLiving(pose);tick(Controls::Use);for(int n=0;n<15;++n)tick();
@@ -1184,6 +1491,41 @@ if(argc>6&&std::string(argv[6]).rfind("hud=",0)==0){
     std::cout<<"HUD "<<target<<" profile="<<touchProfile(w)<<" crew="<<ui.field.seats.size()<<std::endl;
     for(auto& seat:ui.field.seats)std::cout<<"SEAT "<<seat.id<<" occ="<<seat.occupied<<" local="<<seat.localPlayer<<" xy="<<seat.x<<"/"<<seat.y<<std::endl;
     demand(!ui.field.seats.empty()&&std::any_of(ui.field.seats.begin(),ui.field.seats.end(),[](const auto& s){return s.occupied&&s.localPlayer;}),"No local seat indicator");
+    if(auto debris=std::getenv("OB42_RADAR_CONTACT")){
+        // A live collision root from an emitter must be sensed on the first
+        // HUD paint, then lose its ID when its own scripted life ends.
+        const auto definition=EmittedObjectDefinition::load(g->vehicles.emittedObjects.at(canonical(debris)),g->particleData.meshes);
+        auto objects=g->particles->emittedObjectWorld().lock();
+        demand(objects&&definition.collision&&definition.destroyed,"Expected timed collidable debris");
+        ObjectNode* sensor=nullptr;
+        for(size_t seat=0;seat<ui.field.seats.size()&&w.drivenModel()==id;++seat){
+            if(auto control=w.occupiedControlNode();control&&vehicleRadarInput(w).enabled)
+                sensor=vehicleSeatSonar(graph.nodes.at(*control)->object,graph.context);
+            if(sensor)break;
+            const int next=w.nextSeatNumber(1);
+            if(!next)break;
+            keys={};keys.seatRequest=next;
+            g->frame(1./30,keys);ui.update(1.f/30);g->finish(1.f/30);
+            for(int n=0;n<4;++n)tick();
+        }
+        demand(sensor,"No available radar station");
+        const auto settings=VehicleSonar::load(graph.model.nodes.at(graph.index(*sensor)));
+        const float offset=std::min(24.f,settings.radius*.3f);
+        const V3 point=sensor->worldPosition()+V3{offset,settings.radarMode?offset:-offset,offset};
+        objects->spawn(definition,placementTransform(point,V3{}),V3{},V3{});
+        const auto radar=vehicleRadarInput(w);
+        const auto hit=std::find_if(radar.sensed.begin(),radar.sensed.end(),[&](const auto& contact){
+            return simd_length_squared(contact.position-point)<.0001f;
+        });
+        demand(hit!=radar.sensed.end()&&radar.registeredPosition(hit->id),"Live radar contact missing");
+        draw();
+        for(int n=0;n<int(std::ceil(definition.lifetime*30))+5;++n)tick();
+        demand(!radar.registeredPosition(hit->id),"Expired radar contact retained its world ID");
+        draw();
+        std::cout<<"RADAR_OK "<<definition.name<<" id="<<hit->id<<" contacts="<<radar.sensed.size()
+            <<" seat="<<w.seatNumber().value_or(0)<<" upward="<<settings.radarMode<<std::endl;
+        return 0;
+    }
     if(std::getenv("OB42_TILT_ONLY")){checkGyro(w,4);std::cout<<"TILT_OK "<<target<<std::endl;return 0;}
     if(std::getenv("OB42_INSPECT_SEATS")){
         std::cout<<"CABIN_ENTRY "<<target<<" "<<*w.seatNumber()<<" door="<<*entry<<std::endl;

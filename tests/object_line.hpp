@@ -67,5 +67,11 @@ static void objectLineTests(const std::function<void(const char*,const std::func
         MeshCollisionBinding binding(meshes,selection);ObjectNode o;setup(o,binding.geometry,3);CollisionTraversalContext c;
         check(restrictedExitLineBlocked(V3{-1,0,0},V3{1,0,0},{&o},nullptr,c)&&selection==1);
         selection=0;check(!restrictedExitLineBlocked(V3{-1,0,0},V3{1,0,0},{&o},nullptr,c)&&selection==0);
+        check(restrictedExitLineBlocked(V3{-1,0,0},V3{1,0,0},{&o},nullptr,c,1)&&selection==0);
+        ObjectLineBatch batch;
+        check(originalExplosionObjectBlocked(V3{-1,0,0},V3{2,0,0},{&o},nullptr,c,&batch,1));
+        selection=1;
+        check(!originalExplosionObjectBlocked(V3{-1,0,0},V3{2,0,0},{&o},nullptr,c,&batch,0));
+        check(selection==1&&originalExplosionObjectBlocked(V3{-1,0,0},V3{2,0,0},{&o},nullptr,c,&batch));
     });
 }

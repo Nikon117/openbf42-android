@@ -5,6 +5,7 @@
 #include <iterator>
 #include <set>
 #include <stdexcept>
+#include <string_view>
 namespace bf {
 std::filesystem::path gameModFile(const std::filesystem::path& root,const std::string& name) {
     auto path=root;
@@ -38,6 +39,38 @@ std::vector<std::filesystem::path> sortedDirectory(const std::filesystem::path& 
     for(const auto& entry:std::filesystem::directory_iterator(path,error))result.push_back(entry.path());
     std::sort(result.begin(),result.end());return result;
 }
+// Parallel installs may suffix the folder with the exact declared version,
+// while init.con still calls the first root by its original name. Substitute
+// only that self-reference, never prepend the installed mod to a dependency
+// list or fall back to assets of a different version.
+void resolveVersionedRoot(GameModDescriptor& mod){
+    if(mod.modPaths.empty()||mod.version.empty())return;
+    const auto own="Mods/"+mod.id+"/";
+    const auto id=canonical(mod.id);
+    const auto normalize=[](const std::string& p){
+        auto path=canonical(p);
+        if(!path.empty()&&path.back()!='/')path.push_back('/');
+        return path;
+    };
+    const auto first=normalize(mod.modPaths.front());
+    if(first.size()<=6||first.compare(0,5,"mods/")||first.find('/',5)!=first.size()-1)return;
+    const auto stem=first.substr(5,first.size()-6);
+    if(id.size()<=stem.size()+1||id.compare(0,stem.size(),stem)||
+       std::string_view("_-. ").find(id[stem.size()])==std::string_view::npos)return;
+    const auto version=[](std::string text){
+        text=canonical(std::move(text));
+        text.erase(std::remove_if(text.begin(),text.end(),[](char c){
+            return c=='.'||c=='-'||c=='_'||c==' ';
+        }),text.end());
+        if(!text.empty()&&text.front()=='v')text.erase(0,1);
+        return text;
+    };
+    const auto suffix=version(id.substr(stem.size()+1));
+    if(suffix.find_first_of("0123456789")==std::string::npos||suffix!=version(mod.version))return;
+    for(const auto& path:mod.modPaths)if(normalize(path)==canonical(own))return;
+    if(gameModFile(mod.directory,"Archives/Objects.rfa").empty())return;
+    mod.modPaths.front()=own;
+}
 std::string errorMessage(const GameModDescriptor& mod){
     std::string message="Cannot activate mod "+mod.id;
     for(const auto& diagnostic:mod.diagnostics)message+="\n"+diagnostic.source.file+":"+
@@ -58,12 +91,8 @@ GameModCatalog GameModCatalog::discover(const std::filesystem::path& dataDirecto
             return readText(gameModFile(dataDirectory,name));
         },[&](const AiStartupCommand& command)->AiStartupCommandResult{
             mod.initCommands.push_back(command);
-            auto key=canonical(command.name);
-            // ConsoleObjects::getConsoleObject 3917b8..39188c retries a
-            // missing set-prefixed name as a writable property. The original
-            // registers customGameName, customGameVersion, customGameUrl and customGameInfo.
-            if(key=="game.setcustomgamename"||key=="game.setcustomgameversion"||
-               key=="game.setcustomgameurl"||key=="game.setcustomgameinfo")key.erase(5,3);
+            const auto key=canonical(command.name);
+            const auto property=CustomGameProperties::field(key);
             if(key=="menu.setintromoviepath"){
                 if(command.args.size()!=2)return {AiStartupCommandStatus::Rejected,"Expected game and movie path for "+command.name};
                 // Win32 Setup +0xa48 is a case-insensitive map. Insert leaves
@@ -81,25 +110,24 @@ GameModCatalog GameModCatalog::discover(const std::filesystem::path& dataDirecto
                 return {AiStartupCommandStatus::Applied,{}};
             }
             auto music=std::find(musicCommands.begin(),musicCommands.end(),key);
-            if(key!="game.customgamename"&&key!="game.addmodpath"&&key!="game.customgameversion"&&
-               key!="game.customgameurl"&&key!="game.customgameinfo"&&music==musicCommands.end())return {};
+            if(!property&&key!="game.addmodpath"&&music==musicCommands.end())return {};
             if(command.args.size()!=1)return {AiStartupCommandStatus::Rejected,"Expected one argument for "+command.name};
             const auto& value=command.args[0];
-            if(key=="game.customgamename")mod.displayName=value;
+            if(property)mod.*property=value;
             else if(key=="game.addmodpath")mod.modPaths.push_back(value);
-            else if(key=="game.customgameversion")mod.version=value;
-            else if(key=="game.customgameurl")mod.url=value;
-            else if(key=="game.customgameinfo")mod.description=value;
             else mod.music.at(size_t(music-musicCommands.begin()))=value;
             return {AiStartupCommandStatus::Applied,{}};
         });
+        console.readProperty=[&](const std::string& name){return mod.readProperty(name);};
         console.sourceOpened=[&](const auto& path,const auto& bytes,bool included){
             mod.initSources.push_back({path,bytes,included});
         };
         console.run({"Mods/"+mod.id+"/init.con",{}});
         mod.diagnostics.insert(mod.diagnostics.end(),console.diagnostics.begin(),console.diagnostics.end());
+        resolveVersionedRoot(mod);
+        size_t pathIndex=0;
         for(const auto& command:mod.initCommands)if(canonical(command.name)=="game.addmodpath"&&command.args.size()==1){
-            const auto root=gameModFile(dataDirectory,command.args[0]);
+            const auto root=gameModFile(dataDirectory,mod.modPaths.at(pathIndex++));
             if(root.empty()||!std::filesystem::is_directory(root))
                 mod.diagnostics.push_back({command.source,"Declared mod search directory does not exist: "+command.args[0]});
         }
@@ -215,6 +243,7 @@ void GameModActivation::registerLevelDirectory(Vfs& files,const std::string& mod
 }
 void GameModActivation::mountShared(Vfs& files)const {
     files=Vfs{}; // Setup::loadArchives first calls FileManager::clearArchives.
+    files.levelScriptMode.mod_=mod_;
     std::vector<std::filesystem::path> loose{dataDirectory_};loose.insert(loose.end(),roots_.begin(),roots_.end());
     files.setOriginalSearchRoots(std::move(loose));
     files.lexiconFiles_.clear();
@@ -252,6 +281,8 @@ void GameModActivation::mountLevelFiles(Vfs& files,const std::filesystem::path& 
         for(const auto& modPath:levelPaths_)registerLevelDirectory(files,modPath);
     files.openDeferredOriginalGroup(group);
     files.levelPrefix_=group;
+    files.levelScriptMode.mod_=mod_;
+    files.soldierSources_.reset();
     // A large inspection catalogue can share one terrain and vary only the
     // placement files and level-specific models. Never expose the other
     // pages to script enumeration, nor override a normal mod map.

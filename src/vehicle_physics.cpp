@@ -382,7 +382,8 @@ void VehicleRootPhysics::update(simd::float3x3 basis,const Parameters& p,float d
     const std::function<void(V3)>& setPosition,const std::function<void(simd::float3x3)>& setRotation,
     const std::function<std::optional<GeometryBounds>()>& currentBounds,bool simpleBody) {
     demand(std::isfinite(dt)&&dt>0&&std::isfinite(p.gravity)&&std::isfinite(p.gravityModifier)&&
-        p.mass>0&&std::isfinite(p.mass)&&p.drag>=0&&std::isfinite(p.drag)&&p.immersion>=0&&
+        // Just as in the point solver, only the drag branch divides by mass.
+        (p.mass>0||(p.mass==0&&p.drag==0))&&std::isfinite(p.mass)&&p.drag>=0&&std::isfinite(p.drag)&&p.immersion>=0&&
         finite(p.wind)&&finite(p.inertiaModifier)&&bool(setPosition)&&bool(setRotation),"Unresolved vehicle root inputs");
     // PhysicsNode::updatePhysics 0x360e4..0x361f8. Strict comparisons, before
     // drag/integration. A negative counter skips the counter update; the

@@ -21,7 +21,14 @@ struct OriginalStandardMeshShaderDeclaration {
 // File-cache projection also registers PatchTerrain Mask/Single/Water names.
 // Those builders perform no named texture requests at endShader.
 std::vector<OriginalStandardMeshShaderDeclaration> originalStandardMeshShaderDeclarations(const std::string&);
+// Extra per-part states for render passes that require an explicit blend
+// and the authored alpha threshold. Ordinary meshes do not allocate these.
+struct StandardMeshBlend {
+    bool additive=false;
+    float alphaTestRef=0;
+};
 // Shared bounded StandardMesh/Default projection. Retains authored texture and
 // established render flags; lighting/environment-map execution stays separate.
-void applyStandardMeshMaterialScript(Mesh&,Vfs&,const LevelTexturePaths&,const std::string&);
+void applyStandardMeshMaterialScript(Mesh&,Vfs&,const LevelTexturePaths&,const std::string&,
+                                     bool useDefaultTexture=true,std::vector<StandardMeshBlend>* blends=nullptr);
 }

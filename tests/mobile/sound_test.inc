@@ -1,6 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Test-only diagnostics for the Android sound graph.
 static void checkSoundState(){
+    {
+        const auto sample=VehicleSoundScript::parse("newPatch\nload fx.wav\nminDistance 1\npan 0.5\nstop ImmediateReset\n");
+        auto layer=sample.layers.at(0);
+        std::array<float,3> levels{.5f,.75f,.8f};layer.balance(levels);
+        demand(layer.resetOnStop&&levels[0]==.5f&&levels[1]==.75f,"Centred balance changed spatial gain");
+        layer.pan=0;layer.balance(levels);
+        demand(levels[0]==.5f&&levels[1]==0&&levels[2]==.8f,"Left balance or attenuation changed");
+        levels={1,1,1};layer.pan=1;layer.balance(levels);
+        demand(levels[0]==0&&levels[1]==1,"Right balance did not mute left channel");
+    }
     auto pcmHeader=[](unsigned length,unsigned declaredLength,unsigned channels){
         std::vector<uint8_t> bytes(44+length,0);
         auto word=[&](unsigned pos,unsigned value){for(unsigned i=0;i<4;++i)bytes[pos+i]=uint8_t(value>>(8*i));};
@@ -83,6 +93,19 @@ static void checkSoundState(){
         auto& mixed=bank.performances["mixed"].patches;
         mixed.push_back({{looping,layer("tail",.1f)},false});
         mixed.resize(7);mixed[4].layers={looping};mixed[6].layers={looping};
+        auto shot=layer("shot",.25f);
+        shot.sound.resetOnStop=true;
+        bank.performances["wreck"].patches.push_back({{looping,shot,timed,waiting},false});
+        auto& fire=bank.performances["fire"].patches;
+        fire.resize(6);fire[5].layers={shot};
+        bank.performances["other"].patches=fire;
+        auto& ranged=bank.performances["ranged"].patches;
+        ranged=fire;
+        ranged[5].layers.front().sound.effects.push_back({SoundEnvelope::Source::Distance,false,false,{1,3,1,-1}});
+        auto& phased=bank.performances["phased"].patches;
+        phased=fire;
+        phased[5].layers.front().sound.effects.push_back({SoundEnvelope::Source::Release,false,false,{0,.2f,1,-1}});
+        phased[5].layers.push_back(looping);
         bank.performances["background"].patches.push_back({{layer("d",.1f)},false});
         unsigned draw=0;
         GameplaySoundScene scene(std::move(bank),[&]{return (draw++>>1)&1u;});
@@ -145,6 +168,52 @@ static void checkSoundState(){
         for(unsigned n=0;n<blocks;++n)mix();
         update();
         demand(!scene.residentPatches(),"Normal tail never finished");
+        // A finite shot in the group normally used for automatic fire has
+        // its own sample lifetime, even when the magazine empties immediately.
+        VehicleWeaponSoundState gun({"fire"},[]{return 0u;});
+        auto press=[&](uint64_t id){
+            send(gun.observeInput(true,0,0,true,id,pose));
+            update();demand(mix()>0,"Missing shot");
+        };
+        press(20);
+        for(int i=0;i<4;++i)send(gun.update(1.f/30,30,0,20,pose));
+        update();demand(mix()>0,"Trigger release clipped a finite shot");
+        press(20);
+        auto pair=scene.audibleSources();
+        demand(pair.size()==2&&pair[0].cursor>pair[1].cursor,"Retrigger lost the previous shot");
+        for(unsigned i=0;i<blocks;++i)mix();
+        update();demand(!scene.residentPatches(),"Gunshots did not expire naturally");
+        press(20);press(20);send(gun.stop(20,pose));update();
+        demand(mix()==0&&!scene.activeVoices(),"Emitter teardown missed an old shot");
+        VehicleWeaponSoundState gated({"phased"},[]{return 0u;});
+        send(gated.observeInput(true,0,0,true,22,pose));update();mix();
+        for(int i=0;i<5;++i)send(gated.update(1.f/30,30,0,22,pose));
+        update();auto releasing=scene.audibleSources();
+        demand(releasing.size()==1&&!releasing[0].loop&&mix()>0,"Release stopped the wrong layer");
+        update();update();demand(!scene.activeVoices(),"One-shot ignored its release curve");
+        // The same sample is shared by two performances. The oldest shots
+        // expire first even when their actor is still active.
+        for(unsigned i=0;i<10;++i){
+            GameplaySoundEvent x;x.owner=30+i;x.performance=i%2?"fire":"other";x.patches={5};
+            x.playback=GameplaySoundEvent::Playback::WhileHeld;scene.event(x);
+            update();mix();
+        }
+        auto pool=scene.audibleSources();
+        demand(pool.size()==8&&pool.front().owner==32&&pool.back().owner==39,"Weapon channel budget or age ordering");
+        for(unsigned i=0;i<blocks;++i)mix();
+        update();demand(!scene.residentPatches(),"Retired channels leaked");
+        press(20);
+        GameplaySoundEvent farGun;farGun.performance="ranged";farGun.patches={5};
+        farGun.playback=GameplaySoundEvent::Playback::WhileHeld;farGun.position={0,0,10};
+        for(unsigned id=40;id<51;++id){farGun.owner=id;scene.event(farGun);}
+        update();mix();
+        auto audible=scene.audibleSources();
+        demand(audible.size()==1&&audible[0].owner==20,"Silent distant shots displaced an audible voice");
+        for(unsigned id=40;id<51;++id)scene.move(id,V3{0,0,.1f*float(id-40)});
+        update();audible=scene.audibleSources();
+        demand(audible.size()==8&&audible.front().owner==40&&audible.back().owner==47&&
+               audible[0].cursor>0,"Entering range lost phase or retained the wrong channels");
+        scene.reset();
         for(unsigned slot:{4u,6u}){
             GameplaySoundEvent x;x.performance="mixed";x.owner=10;x.patches={slot};
             x.playback=GameplaySoundEvent::Playback::Once;scene.event(x);update();
@@ -153,6 +222,16 @@ static void checkSoundState(){
             update();
             demand(!scene.residentPatches(),"One-shot inherited infinite repeat");
         }
+        GameplaySoundEvent wreck;wreck.owner=81;wreck.performance="wreck";
+        scene.event(wreck);update();mix();
+        demand(scene.activeVoices()==3,"Missing mixed wreck layers");
+        wreck.stop=true;wreck.playback=GameplaySoundEvent::Playback::Detached;
+        scene.event(wreck);update();
+        demand(scene.activeVoices()==2&&mix()>0,"Wreck removal cut the blast or kept the fire loop");
+        for(unsigned i=0;i<blocks;++i)mix();
+        demand(scene.activeVoices()==1,"Timed blast loop lost its envelope");
+        for(int i=0;i<16;++i){update();mix();}
+        demand(!scene.residentPatches(),"Removed wreck retained an audio voice");
         GameplaySoundEvent marker;
         marker.performance="release";marker.owner=901;
         scene.event(marker);update();demand(mix()==0,"Release played before stop");
@@ -309,7 +388,7 @@ static void checkObjectSounds(const char* root,const std::string& mod){
             }
             if(cmd=="objecttemplate.loadsoundscript"){
                 if(a.size()>1&&a.front()=='"'&&a.back()=='"')a=a.substr(1,a.size()-2);
-                scripts.try_emplace(originalSoundScriptPath(file,a),kind.empty()?"inherited":kind,node);
+                scripts.try_emplace(objectSoundScriptPath(assets,file,a),kind.empty()?"inherited":kind,node);
             }
         }
     }
@@ -323,7 +402,7 @@ static void checkObjectSounds(const char* root,const std::string& mod){
         else {
             selected=sharedSoundScript(assets,localSoundScript(assets,file,node));
             if(kind=="firearms"||kind=="handfirearms")bank.loadWeapon(assets,selected);
-            else bank.load(assets,selected,"");
+            else bank.load(assets,selected,std::getenv("OB42_OBJECT_LANGUAGE")?std::getenv("OB42_OBJECT_LANGUAGE"):"");
         }
         for(auto& issue:bank.issues)if(!originalSoundCommandDiagnostic(issue)){
             std::cout<<"NOTE "<<file<<" "<<issue<<"\n";++diagnostics;

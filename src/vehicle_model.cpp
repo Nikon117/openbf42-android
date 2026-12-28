@@ -4,6 +4,7 @@
 #include "vehicle_entry_radius.hpp"
 #include "object_spring151.hpp"
 #include "vehicle_model.hpp"
+#include "lens_flare.hpp"
 #include "asset_spelling.hpp"
 #ifdef OPENBF42_COMPONENT_TEST
 #include "vehicle_audit.hpp"
@@ -12,10 +13,13 @@
 #endif
 #include "bundle_child_variant.hpp"
 #include "conquest.hpp"
+#include "original_object_template_methods160.hpp"
 #include "template_mask_console.hpp"
 #include "console_vector.hpp"
 #include "console_reused_float.hpp"
+#include "object_rotational149.hpp"
 #include "geometry_scale.hpp"
+#include "geometry_reference.hpp"
 #include "template_child_transform.hpp"
 #include "console_arguments.hpp"
 #include "level_textures.hpp"
@@ -79,7 +83,7 @@ std::optional<V3> rotationMaximum(const std::string& argument) {
     const auto axes=originalConsoleReusedFloatComponents<3>(argument,"maxRotation");
     return V3{axes[0],axes[1],axes[2]};
 }
-struct Object {TemplatePlacementHistory transforms;std::map<int,std::string> teamGeometry;std::string type,geometry,source,authoredName;std::vector<Placement> children;std::vector<std::string> muzzlePositions;std::map<size_t,int> childVariants;std::map<std::string,std::string> properties;std::vector<std::string> soundScripts;std::vector<size_t> animationBoneChildren;std::vector<int> pcoPositionIds;uint32_t collisionGroups=0,seatFlags=0;std::optional<SupplyDepotDefinition> supply;std::optional<ObjectSpawnerDefinition> spawner;std::vector<SkeletonIKDeclaration> skeletonIK;size_t sourceLine=0;};
+struct Object {TemplatePlacementHistory transforms;std::map<int,std::string> teamGeometry;std::string type,geometry,source,authoredName;std::vector<Placement> children;std::vector<std::string> muzzlePositions;std::map<size_t,int> childVariants;std::map<std::string,std::string> properties;std::vector<std::string> soundScripts;std::vector<std::pair<std::string,std::string>> areaCommands;std::vector<size_t> animationBoneChildren;std::vector<int> pcoPositionIds;uint32_t collisionGroups=0,seatFlags=0;std::optional<SupplyDepotDefinition> supply;std::optional<ObjectSpawnerDefinition> spawner;std::vector<SkeletonIKDeclaration> skeletonIK;size_t sourceLine=0;};
 struct Geometry {std::string type,file;V3 scale={1,1,1};std::string skin,authoredFile;};
 struct Catalog {
     int activeMember=0;
@@ -88,11 +92,14 @@ struct Catalog {
     VehicleModels::EffectBindings effects;
     std::map<std::string,OriginalConsoleBoolArgument> templateBoolArguments;
     std::map<std::string,std::string> templateStringArguments;
+    std::map<std::string,float> engineArguments;
     TemplateMaskConsole symbols;
     std::string spawnFile;
     bool modeScope=false;
     std::map<std::string,std::string> modeSpawners;
-    explicit Catalog(Vfs& assets):symbols(assets){}
+    std::vector<std::string> modeDeclarations;
+    const Vfs& files;
+    explicit Catalog(Vfs& assets):symbols(assets),files(assets){}
     std::map<std::string,Object> objects;std::map<std::string,Geometry> geometries;
     std::map<std::string,std::string> invalid;
     std::map<std::string,uint32_t> selectors;
@@ -107,7 +114,7 @@ struct Catalog {
         const auto source=originalArchivePath(command.source.file);
         const auto sourceLine=command.source.line;
         const auto key=canonical(command.name);
-        if(command.args.empty()&&key!="objecttemplate.setsoldierexitlocation")return;
+        if(command.args.empty()&&key!="objecttemplate.setsoldierexitlocation"&&key!="objecttemplate.initlensflares")return;
         if(key=="objecttemplate.addtemplate"&&command.args.size()!=1){
             consoleWarnings.push_back(source+":"+std::to_string(sourceLine)+": addTemplate requires one child");
             return;
@@ -165,6 +172,7 @@ struct Catalog {
             }
             Object declaration;declaration.authoredName=authoredName;declaration.type=canonical(type);declaration.source=source;declaration.sourceLine=sourceLine;
             objects[object]=std::move(declaration);
+            if(modeScope)modeDeclarations.push_back(object);
             if(canonical(type)=="supplydepot")objects[object].supply.emplace();
             if(canonical(type)=="objectspawner")objects[object].spawner.emplace();
         }else if(key=="objecttemplate.active"){
@@ -187,6 +195,21 @@ struct Catalog {
         else if(key=="geometrytemplate.setskin"&&!geometry.empty())geometries[geometry].skin=canonical(args);
         else if(key.rfind("objecttemplate.",0)==0&&!object.empty()) {
             auto& o=objects[object];auto property=key.substr(15);
+            if(o.type=="engine"&&projectOriginalEngineScalar149(property,command,engineArguments,o.properties,consoleWarnings))return;
+            if(o.type=="lensflare"){
+                auto& flare=effects.flares[object];
+                if(!flare){flare=std::make_shared<LensFlareDefinition>();flare->name=object;}
+                try{
+                    auto result=applyLensFlareProperty(*flare,command,[](const std::string& path){return path;});
+                    if(result.status==AiStartupCommandStatus::Applied)return;
+                }catch(const std::bad_alloc&){throw;}
+                catch(const std::exception& e){
+                    // A rejected legacy or malformed part has no bearing
+                    // on the rest of the object or the weapon that owns it.
+                    consoleWarnings.push_back(source+":"+std::to_string(sourceLine)+": "+key+": "+e.what());
+                    return;
+                }
+            }
             if(property=="attachtolistener"||property=="setattachtolistener"||property=="getattachtolistener"){
                 originalConsoleArgumentCount(command.args.size(),0,1);
                 if(!command.args.empty())o.properties["setattachtolistener"]=
@@ -209,6 +232,11 @@ struct Catalog {
             // the prior/default ID intact, rather than storing empty text.
             if(o.type=="spawnpoint"&&property=="setspawnid")
                 originalConsoleArgumentCount(originalConsoleArguments(args).size(),1,1);
+            if(property=="addworkonmaterial"&&o.type=="effectbundle"){
+                originalConsoleArgumentCount(command.args.size(),1,1);
+                effects.definitions[object].materials.push_back(std::stoi(command.args.front()));
+                return;
+            }
             if(property=="addarmoreffect"){
                 const auto& words=command.args;
                 originalConsoleArgumentCount(words.size(),3,3);
@@ -235,8 +263,9 @@ struct Catalog {
                 o.supply->command(property,args);
             }
             if(o.spawner){
-                if(property=="spawndelayatstart"||property=="holdobject"||property=="teamonvehicle")
-                    args=templateBoolArguments[property].extract(args)?"1":"0";
+                const auto member=originalObjectTemplateMember(property);
+                if(member=="spawndelayatstart"||member=="holdobject"||member=="teamonvehicle")
+                    args=templateBoolArguments[std::string(member)].extract(args)?"1":"0";
                 o.spawner->command(property,args);
                 if(property=="objecttemplate"||property=="setobjecttemplate")return;
             }
@@ -298,7 +327,9 @@ struct Catalog {
                 }
                 return;
             }
-            if(property=="loadsoundscript")o.soundScripts.push_back(originalSoundScriptPath(source,args));
+            if(o.type=="areaobject"&&(property=="addlinepoint"||property=="triggerradius"))
+                o.areaCommands.emplace_back(property,args);
+            if(property=="loadsoundscript")o.soundScripts.push_back(objectSoundScriptPath(files,source,args));
             if(property=="addpcoposid"){size_t end;int id=std::stoi(args,&end);demand(end==args.size(),"Invalid PCO position ID");o.pcoPositionIds.push_back(id);}
             else if(property=="setteamgeometry") {std::istringstream in(args);int team;std::string geometry;if(in>>team>>geometry)o.teamGeometry[team]=canonical(geometry);}
             else if(property=="geometry"||property=="setgeometry") {
@@ -309,6 +340,16 @@ struct Catalog {
                 if(!command.args.empty())o.geometry=canonical(command.args.front());
             }
             else if(property=="addtemplate"){o.children.push_back({canonical(args)});activeMember=int(o.children.size())-1;}
+            else if(property=="removetemplate"){
+                originalConsoleArgumentCount(command.args.size(),1,1);
+                if(auto member=removeTemplateChild(canonical(args),activeMember,o.children)){
+                    o.transforms.remove(*member);
+                    remapChildMetadata(*member,o.childVariants,o.skeletonIK);
+                    auto& bones=o.animationBoneChildren;
+                    bones.erase(std::remove(bones.begin(),bones.end(),*member),bones.end());
+                    for(auto& index:bones)if(index>*member)--index;
+                }
+            }
             else if(property=="setactivetemplate"){
                 originalConsoleArgumentCount(command.args.size(),1,1);
                 selectTemplateChild(command.args,activeMember,o.children.size());
@@ -318,7 +359,10 @@ struct Catalog {
                 const auto integer=[](const std::string& text){int value;std::istringstream in(text);in.imbue(std::locale::classic());demand(bool(in>>value),"Unresolved child variant/member integer: "+text);return value;};
                 const int value=integer(words[0]);
                 const int member=words.size()==2?integer(words[1]):activeMember;
-                if(member>=0&&size_t(member)<o.children.size())o.childVariants[size_t(member)]=value;
+                if(member>=0&&size_t(member)<o.children.size()){
+                    o.childVariants[size_t(member)]=value;
+                    o.children[size_t(member)].variants=unsigned(std::max(0,value));
+                }
             }
             else if(property=="addskeletonik") {
                 // The validator at 0x121690 calls getActiveTemplate's
@@ -637,7 +681,8 @@ void recoverSpawnNames(Catalog& catalog,Vfs& files,const std::string& level,Vehi
         }
     }
 }
-Mesh mesh(Vfs& v,const std::string& path,bool partial,const LevelTexturePaths& levelTextures={}) {
+Mesh mesh(Vfs& v,const std::string& path,bool partial,const LevelTexturePaths& levelTextures={},
+          std::vector<StandardMeshBlend>* blends=nullptr) {
     // StandardMesh copies authored UV words verbatim, including unused NaNs
     // in retail vehicle consoles. Position, normal and index validation still
     // belongs to the shared decoder; the explicit partial projection may omit faces.
@@ -660,7 +705,7 @@ Mesh mesh(Vfs& v,const std::string& path,bool partial,const LevelTexturePaths& l
     const auto rs=resolveLevelFile(v,v.levelPrefix(),path.substr(0,path.size()-3)+".rs");
     // Textureless helper geometry is also used by level-specific models.
     // Retain its authored mesh, bounds and collision when no .rs exists.
-    applyStandardMeshMaterialScript(result,v,textures,v.contains(rs)?v.text(rs):std::string{});
+    applyStandardMeshMaterialScript(result,v,textures,v.contains(rs)?v.text(rs):std::string{},true,blends);
     return result;
 }
 }
@@ -732,10 +777,19 @@ float VehicleNode::scalar(const std::string& key) const {
         auto word=canonical(value);
         if(word=="c_true"||word=="true")return 1;
         if(word=="c_false"||word=="false")return 0;
+        // Ordinary objects emitted as debris can share the particle writer's
+        // fixed-value notation. Never reduce a random distribution to a scalar.
+        if(word.rfind("crd_none/",0)==0&&(type=="simpleobject"||type=="bundle"||type=="animatedbundle")){
+            const auto split=word.find('/',9);
+            if(split!=std::string::npos&&(word.substr(split)=="/0/0"||word.substr(split)=="/0"))
+                return originalConsoleScalar(word.substr(9,split-9),key.c_str());
+        }
     }
     return originalConsoleScalar(value,key.c_str());
 }
-Mesh loadVehicleMesh(Vfs& assets,const std::string& path,bool partial){return mesh(assets,path,partial,LevelTexturePaths(assets,assets.levelPrefix()));}
+Mesh loadVehicleMesh(Vfs& assets,const std::string& path,bool partial,std::vector<StandardMeshBlend>* blends){
+    return mesh(assets,path,partial,LevelTexturePaths(assets,assets.levelPrefix()),blends);
+}
 V3 defaultShaderSolidColor(const std::string& script) {
     V3 out={0,0,0}; // ShaderManager constructor230d80..8c.
     for(const auto& [key,value]:commands(script))if(key=="shadermanager.setdefaultshadersolidcolor") {
@@ -753,6 +807,12 @@ V3 VehicleNode::vector(const std::string& key) const {
             if(!properties.count(key))return {0,0,0}; // Constructor0x198d2c..34.
             const auto value=rotationMaximum(properties.at(key));
             demand(bool(value),"Unwritten original maxRotation input outside catalog repair");return *value;
+        }
+        if(key=="inertiamodifier"){
+            // The Windows setter 0x512980 calls the shared vector extractor
+            // 0x41ad50, reusing the same float for each component.
+            const auto axes=originalConsoleReusedFloatComponents<3>(properties.at(key),key);
+            return {axes[0],axes[1],axes[2]};
         }
         if(isRotationalTemplate(type)&&(key=="setminrotation"||key=="setpivotposition"||
             key=="setmaxspeed"||key=="setacceleration"||key=="setcontinousrotationspeed")){
@@ -776,6 +836,85 @@ void VehicleModel::updateTransforms() {
         auto& n=alternative.nodes[i];demand(n.parent<int(i),"Destroyed vehicle hierarchy is not parent-first");
         n.model=originalMatrixMultiply(n.relative,n.parent<0?nodes.at(alternative.lodNode).model:alternative.nodes.at(n.parent).model);
     }
+}
+namespace {
+struct Spawn {Placement pose;std::optional<unsigned> team;int groupId=-1;};
+std::vector<Spawn> modePlacements(const Catalog& catalog,const Commands& placementCommands){
+    std::vector<Spawn> placements;
+    for(const auto& [key,args]:placementCommands) {
+        if(key=="object.create"){
+            auto name=canonical(args);
+            auto local=catalog.modeSpawners.find(name);
+            placements.push_back({{local!=catalog.modeSpawners.end()?local->second:name},{}});
+        }
+        else if(!placements.empty()) {
+            if(key=="object.absoluteposition")placements.back().pose.position=originalConsoleVector3(args);
+            else if(key=="object.rotation")placements.back().pose.rotation=originalConsoleVector3(args);
+            else if(key=="object.isvisible"||key=="object.setisvisible")
+                placements.back().pose.visible=OriginalConsoleBoolArgument{}.extract(args);
+            else if(key=="object.setteam")placements.back().team=unsigned(std::stoul(args));
+            else if(key=="object.setosid")placements.back().groupId=std::stoi(args);
+        }
+    }
+    return placements;
+}
+CaptureFlagDefinition flagDefinition(const Catalog& catalog,const Spawn& s,const Object& object){
+    auto property=[](const Object& source,const std::string& key){
+        auto it=source.properties.find(key);
+        if(it==source.properties.end())it=source.properties.find("set"+key);
+        if(it==source.properties.end())throw std::runtime_error(source.source+": missing "+key+" for "+source.authoredName);
+        return it->second;
+    };
+    CaptureFlagDefinition d;
+    d.base=s.pose.name;d.position=s.pose.position;d.rotation=s.pose.rotation;
+    d.team=s.team?int(*s.team):std::stoi(property(object,"team"));
+    d.flag=canonical(property(object,"flagtemplate"));
+    auto target=catalog.objects.find(d.flag);
+    demand(target!=catalog.objects.end()&&target->second.type=="flag",("Unknown flag "+d.flag+" on "+d.base).c_str());
+    d.captureRadius=std::stof(property(object,"radius"));
+    d.pickupRadius=std::stof(property(target->second,"radius"));
+    d.returnSeconds=std::stof(property(target->second,"timetorespawn"));
+    if(auto loc=object.properties.find("setflaglocation");loc!=object.properties.end()){
+        const auto args=originalConsoleArguments(loc->second);
+        originalConsoleArgumentCount(args.size(),2,2);
+        d.flagOffset=originalConsoleVector3(args[0]);d.flagRotation=originalConsoleVector3(args[1]);
+    }
+    return d;
+}
+
+// Some levels also publish a second copy of the mode under GameTypes.
+// Trust the running script unless both bases belong to the same faction.
+// Only accept a complete pair at exactly the two authored sites, without
+// executing a second set of spawners, control points or match settings.
+void recoverFlagTeams(Vfs& files,const Catalog& catalog,const std::string& script,
+                      std::vector<CaptureFlagDefinition>& bases){
+    if(bases.size()!=2||bases.front().team!=bases.back().team)return;
+    const auto main=std::filesystem::path(script);
+    const auto copy=originalArchivePath((main.parent_path()/"GameTypes"/main.filename()).generic_string());
+    if(!files.contains(copy))return;
+    Commands commands;
+    AiStartupConsole projection([&](const std::string& file)->std::optional<std::string>{
+        if(originalArchivePath(file)!=copy)return std::string{};
+        return files.text(copy);
+    },[&](const AiStartupCommand& cmd){
+        commands.emplace_back(canonical(cmd.name),cmd.args.size()==1?cmd.args.front():levelCommandArguments(cmd.args));
+        return AiStartupCommandResult{AiStartupCommandStatus::Applied,{}};
+    });
+    projection.constant=originalAiStartupConstant;
+    projection.readProperty=[&](const std::string& key){return files.levelScriptMode.readProperty(key);};
+    projection.projectCommand=[](const std::string& key){return key.rfind("object.",0)==0;};
+    if(!projection.run({copy,{"host"}}))return;
+    std::vector<CaptureFlagDefinition> pair;
+    for(const auto& s:modePlacements(catalog,commands)){
+        auto it=catalog.objects.find(s.pose.name);
+        if(it!=catalog.objects.end()&&it->second.type=="flagbase")
+            pair.push_back(flagDefinition(catalog,s,it->second));
+    }
+    if(pair.size()!=2||!((pair[0].team==1&&pair[1].team==2)||(pair[0].team==2&&pair[1].team==1)))return;
+    if(simd::length(pair[0].position-bases[0].position)>0.001f)std::swap(pair[0],pair[1]);
+    for(size_t i=0;i<2;++i)if(simd::length(pair[i].position-bases[i].position)>0.001f)return;
+    bases=std::move(pair);
+}
 }
 VehicleModels VehicleModels::load(Vfs& assets,const std::string& prefix) {
     return load(assets,prefix,"conquest");
@@ -874,6 +1013,7 @@ VehicleModels VehicleModels::load(Vfs& assets,const std::string& prefix,const st
     }
 #endif
     for(const auto& file:originalAiObjectConOrder("",files,false))run(file);
+    runLevelStaticObjects(assets,prefix,console);
 #ifdef OPENBF42_COMPONENT_TEST
     if(std::getenv("OB42_GRAPH_RANGE")&&std::getenv("OB42_FULL_CATALOG"))
         for(auto& file:files)if(file.relativeName.find("/ai/")==std::string::npos&&
@@ -891,6 +1031,8 @@ VehicleModels VehicleModels::load(Vfs& assets,const std::string& prefix,const st
         TemplateMaskConsole::Scope scope(catalog.symbols);
         if(!console.run({initialMode.startupScript,{"host"}}))
             throw std::runtime_error("Missing selected game-mode script: "+initialMode.startupScript);
+        for(const auto& invocation:initialMode.supplementalScripts)
+            if(!console.run(invocation))throw std::runtime_error("Missing selected level script: "+invocation.file);
     }else if(hosting){
         // Standalone catalogue and object fixtures have no mode entry.
         if(assets.contains(spawners))run(spawners);
@@ -907,9 +1049,9 @@ VehicleModels VehicleModels::load(Vfs& assets,const std::string& prefix,const st
     for(auto& [id,o]:catalog.objects)
         if(!o.geometry.empty()&&!catalog.geometries.count(o.geometry))geometryNames.insert(o.geometry);
     for(const auto& id:geometryNames){
-        if(id.find(':')!=std::string::npos||id.find("..")!=std::string::npos)continue;
-        if(!assets.contains(resolveGeometryFile(assets,prefix,id)))continue;
-        catalog.geometries.emplace(id,Geometry{"standardmesh",id,{1,1,1},"",id});
+        const auto file=implicitStandardMeshFile(assets,prefix,id);
+        if(!file)continue;
+        catalog.geometries.emplace(id,Geometry{"standardmesh",*file,{1,1,1},"",*file});
 #ifdef OPENBF42_COMPONENT_TEST
         if(std::getenv("OB42_MAP_CHECK"))std::cout<<"MESH_FILE "<<id<<"\n";
 #endif
@@ -966,22 +1108,9 @@ VehicleModels VehicleModels::load(Vfs& assets,const std::string& prefix,const st
         }
     }
     recoverSpawnNames(catalog,assets,prefix,bindings.accepts);
-    struct Spawn {Placement pose;unsigned team=0;int groupId=-1;};std::vector<Spawn> placements;
-    // The original mode script's host branch creates these placements. A
-    // remote client waits for server CreateObject events instead.
-    for(const auto& [key,args]:placementCommands) {
-        if(key=="object.create"){
-            auto name=canonical(args);
-            auto local=catalog.modeSpawners.find(name);
-            placements.push_back({{local!=catalog.modeSpawners.end()?local->second:name},0});
-        }
-        else if(!placements.empty()) {
-            if(key=="object.absoluteposition")placements.back().pose.position=originalConsoleVector3(args);
-            else if(key=="object.rotation")placements.back().pose.rotation=originalConsoleVector3(args);
-            else if(key=="object.setteam")placements.back().team=unsigned(std::stoul(args));
-            else if(key=="object.setosid")placements.back().groupId=std::stoi(args);
-        }
-    }
+    // Only the host materializes the mode's placements. A remote client
+    // waits for server CreateObject events.
+    auto placements=modePlacements(catalog,placementCommands);
     VehicleModels out;out.consoleWarnings=std::move(catalog.consoleWarnings);
     if(executed){
         // Keep the same command order for infantry and vehicles. Spawn and
@@ -992,17 +1121,135 @@ VehicleModels VehicleModels::load(Vfs& assets,const std::string& prefix,const st
             const auto& object=it->second;
             if(object.type=="spawnpoint")executed->soldiers.push_back({s.pose,object.properties});
             else if(object.type=="controlpoint")executed->controls.push_back({s.pose,object.properties});
+            else if(object.type=="flagbase"&&initialMode.settings.captureTheFlag){
+                executed->bases.push_back(flagDefinition(catalog,s,object));
+            }
             else return false;
             return true;
         });
         placements.erase(firstRemoved,placements.end());
+        recoverFlagTeams(assets,catalog,initialMode.startupScript,executed->bases);
+        for(const auto& name:catalog.modeDeclarations){
+            const auto& record=catalog.objects.at(name);
+            auto& node=executed->hierarchy[name];node.type=record.type;
+            if(auto ai=record.properties.find("aitemplate");ai!=record.properties.end())node.aiTemplate=ai->second;
+            for(const auto& child:record.children)node.children.push_back(child.name);
+        }
         out.levelSpawns=executed;
     }
-    for(const auto& [key,owner]:catalog.objects)for(const auto& child:owner.children){
-        auto target=catalog.objects.find(child.name);
-        if(target!=catalog.objects.end()&&target->second.type=="effectbundle"&&
-           (owner.type=="spring"||target->second.properties.count("mindistanceunderwatersurface")))
-            catalog.effects.attached[key].push_back(child);
+    // Keep the authored placements, including repeated copies. Firearms,
+    // projectile and emitter subtrees have independent lifetime owners.
+    for(const auto& [key,owner]:catalog.objects){
+        if(owner.type!="playercontrolobject"&&owner.type!="bundle"&&owner.type!="rotationalbundle"&&
+           owner.type!="animatedbundle"&&owner.type!="simpleobject"&&owner.type!="spring"&&
+           owner.type!="engine"&&owner.type!="obstacle")continue;
+        for(const auto& child:owner.children){
+            auto target=catalog.objects.find(child.name);
+            if(target!=catalog.objects.end()&&(target->second.type=="effectbundle"||
+               target->second.type=="lensflare"||target->second.type=="light"))
+                catalog.effects.attached[key].push_back(child);
+        }
+    }
+    for(const auto& [name,o]:catalog.objects){
+        if(o.type!="effectbundle"&&o.type!="emitter"&&o.type!="spriteparticle"&&o.type!="particle"&&o.type!="dummyobject"&&o.type!="lensflare"&&o.type!="light")continue;
+        auto& d=catalog.effects.definitions[name];
+        d.type=o.type;d.properties=o.properties;d.children=o.children;d.soundScripts=o.soundScripts;
+        if(!o.geometry.empty()){
+            d.properties["geometry"]=o.geometry;
+            if(auto i=catalog.geometries.find(o.geometry);i!=catalog.geometries.end()){
+                auto& g=i->second;
+                catalog.effects.geometries.try_emplace(o.geometry,VehicleModels::EffectBindings::Geometry{g.type,g.file,g.scale});
+            }
+        }
+    }
+    // Some timed effects group gameplay children under a plain Bundle.
+    // Retain the selected subtree, including the authored per-child offsets.
+    // Direct Armor -> SupplyDepot actions already have their own lifetime.
+    std::set<std::string> effectGroups,scannedGroups;
+    auto retainEffectServices=[&](auto&& visit,const std::string& name,unsigned depth)->bool{
+        if(depth>=32)return false;
+        if(effectGroups.count(name))return true;
+        auto found=catalog.objects.find(name);if(found==catalog.objects.end())return false;
+        const auto& o=found->second;
+        if(o.supply){
+            auto& node=out.damageDepots[name];
+            node.name=name;node.type=o.type;node.supply=o.supply;node.properties=o.properties;
+        }else if(o.type=="bundle"){
+            if(!scannedGroups.insert(name).second)return false;
+            bool active=false;
+            for(const auto& child:o.children)active|=visit(visit,child.name,depth+1);
+            if(!active)return false;
+        }else return false;
+        effectGroups.insert(name);
+        auto& d=catalog.effects.definitions[name];
+        d.type=o.type;d.properties=o.properties;d.children=o.children;d.soundScripts=o.soundScripts;
+        return true;
+    };
+    if(hosting)for(const auto& [name,o]:catalog.objects)if(o.type=="effectbundle")
+        for(const auto& child:o.children)retainEffectServices(retainEffectServices,child.name,0);
+    // A script can declare paired Em_/Fx_ variants but use an incomplete
+    // variant name on an emitter. Never rewrite a resolvable reference, cross
+    // a script boundary or borrow another emitter's particle.
+    for(auto& [name,emitter]:catalog.effects.definitions){
+        if(emitter.type!="emitter"||name.rfind("em_",0)!=0)continue;
+        auto target=emitter.properties.find("template");
+        if(target==emitter.properties.end())continue;
+        const auto ref=canonical(target->second);
+        if(ref.size()<=3||ref.rfind("fx_",0)!=0||catalog.objects.count(ref)||catalog.geometries.count(ref))continue;
+        auto id="fx_"+name.substr(3);
+        if(id.rfind(ref,0)!=0)continue;
+        const auto& origin=catalog.objects.at(name);
+        if(id==ref){
+            // A matching E_/Em_/Fx_ triple may omit a leading word in
+            // the particle declaration. Require an actual parent link in
+            // the same script and a single whole-word suffix candidate.
+            const auto parent=catalog.objects.find("e_"+name.substr(3));
+            if(parent==catalog.objects.end()||parent->second.type!="effectbundle"||
+               parent->second.source!=origin.source||
+               std::none_of(parent->second.children.begin(),parent->second.children.end(),
+                   [key=std::string(name)](const auto& child){return child.name==key;}))continue;
+            const auto& label=origin.authoredName;
+            if(label.size()!=name.size())continue;
+            std::string candidate;
+            for(size_t i=4;i+3<=label.size();++i){
+                if(label[i-1]!='_'&&!(std::islower(static_cast<unsigned char>(label[i-1]))&&
+                                     std::isupper(static_cast<unsigned char>(label[i]))))continue;
+                auto other=catalog.objects.find("fx_"+name.substr(i));
+                if(other==catalog.objects.end()||other->second.source!=origin.source||
+                   (other->second.type!="particle"&&other->second.type!="spriteparticle"))continue;
+                if(!candidate.empty()){candidate.clear();break;}
+                candidate=other->first;
+            }
+            if(candidate.empty())continue;
+            id=std::move(candidate);
+        }
+        auto match=catalog.objects.find(id);
+        if(match==catalog.objects.end()||origin.source.empty()||match->second.source!=origin.source||
+           (match->second.type!="particle"&&match->second.type!="spriteparticle"))continue;
+        const auto& defs=catalog.effects.definitions;
+        const auto inUse=std::any_of(defs.begin(),defs.end(),[&](const auto& other){
+            const auto& d=other.second;
+            auto it=d.properties.find("template");
+            return d.type=="emitter"&&it!=d.properties.end()&&canonical(it->second)==id;
+        });
+        if(inUse)continue;
+        target->second=id;
+        out.consoleWarnings.push_back(origin.source+":"+std::to_string(origin.sourceLine)+
+            ": resolved paired particle for "+name+" ("+ref+" -> "+id+")");
+    }
+    for(const auto& [owner,entries]:catalog.effects.damage){
+        const auto object=catalog.objects.find(owner);
+        const bool soldier=object!=catalog.objects.end()&&object->second.type=="bfsoldier";
+        for(const auto& entry:entries){
+            if(soldier)catalog.effects.soldierDamage[owner][entry.threshold].push_back(entry);
+            auto target=catalog.objects.find(entry.name);
+            if(target==catalog.objects.end()||(!target->second.supply&&!target->second.spawner))continue;
+            catalog.armorEffectResources.erase(entry.name);
+            catalog.effects.actionTemplates.insert(entry.name);
+            if(hosting)catalog.effects.actions[owner][entry.threshold].push_back(entry);
+        }
+        if(auto i=catalog.effects.actions.find(owner);i!=catalog.effects.actions.end())
+            for(const auto& entry:entries)i->second.try_emplace(entry.threshold);
     }
     out.effectBindings=std::make_shared<VehicleModels::EffectBindings>(std::move(catalog.effects));
     const auto fighterFile=prefix+"/openbf42/cefighters.con";
@@ -1120,33 +1367,58 @@ VehicleModels VehicleModels::load(Vfs& assets,const std::string& prefix,const st
         if(spawner&&!spawner->effectOnSpawn.empty())out.spawnerEffectResources.insert(spawner->effectOnSpawn);
     }
     std::set<std::string> pendingSpawnTemplates,visitedSpawnTemplates,pendingWeaponTargets;
+    // IsSpawnEffect denotes a hosted emitter. A PCO target goes through the
+    // same template loader as a deployable vehicle. Never instantiate it while
+    // loading assets or running client-only effects.
+    if(hosting)for(const auto& [id,d]:out.effectBindings->definitions){
+        if(d.type!="emitter")continue;
+        auto isSpawn=d.properties.find("isspawneffect"),target=d.properties.find("template");
+        if(isSpawn==d.properties.end()||isSpawn->second!="1"||target==d.properties.end())continue;
+        auto object=catalog.objects.find(canonical(target->second));
+        if(object!=catalog.objects.end()&&object->second.type=="playercontrolobject")
+            pendingWeaponTargets.insert(object->first);
+    }
     out.componentBinding=bindings.accepts;
     for(const auto& key:bindings.preloads){
         auto item=catalog.objects.find(key);
         if(item!=catalog.objects.end()&&item->second.spawner)pendingSpawnTemplates.insert(key);
     }
-    auto placementFor=[&](const std::string& spawner,unsigned team,
+    auto placementFor=[&](const std::string& spawner,std::optional<unsigned> team,
         std::shared_ptr<const VehicleSpawnerPlacement> parentSpawn,size_t parentNode,M4 relative,int groupId) {
         const auto& s=catalog.objects.at(spawner);
         demand(s.type=="objectspawner","Expected an ObjectSpawner: "+spawner);
         if(catalog.invalid.count(spawner))throw std::runtime_error(catalog.invalid.at(spawner));
-        if(s.properties.count("team"))team=unsigned(std::stoul(s.properties.at("team")));
         auto placement=std::make_shared<VehicleSpawnerPlacement>();
         placement->name=spawner;placement->source=s.source;placement->parent=std::move(parentSpawn);
         placement->parentNode=parentNode;placement->relative=relative;
         demand(s.spawner.has_value(),"Missing ObjectSpawner definition: "+spawner);
-        placement->definition=*s.spawner;placement->team=int(team);placement->groupId=groupId;
+        // Both template setters (team/setTeam, holdObject/setHoldObject, etc.)
+        // already ran in order. Only an instance command can override their
+        // result. Child spawners start from their own definition on every life.
+        placement->definition=*s.spawner;
+        placement->team=team?int(*team):s.spawner->team;placement->groupId=groupId;
         // ControlPoint::init -> control -> CPEnable sets matching spawners'
         // teams before their first frame creates anything (0xe294c/0xe3098).
         // Retain authored point order and neutral points' no-op behavior.
         if(!placement->parent&&groupId!=-1)for(const auto& point:initialMode.points)
             if(point.team!=0&&point.objectSpawnerGroup==groupId){placement->team=point.team;placement->active=true;}
-        if(s.properties.count("spawnoffset"))placement->spawnOffset=vec(s.properties.at("spawnoffset"));
-        if(s.properties.count("holdobject"))placement->holdObject=std::stof(s.properties.at("holdobject"))!=0;
-        if(s.properties.count("teamonvehicle"))placement->teamOnVehicle=std::stof(s.properties.at("teamonvehicle"))!=0;
-        if(s.properties.count("nrofobjecttospawn"))placement->remaining=std::stoi(s.properties.at("nrofobjecttospawn"));
+        placement->spawnOffset=s.spawner->spawnOffset;
+        placement->holdObject=s.spawner->holdObject;
+        placement->teamOnVehicle=s.spawner->teamOnVehicle;
+        placement->remaining=s.spawner->numberToSpawn;
         if(placement->remaining>0)--placement->remaining;
         return std::shared_ptr<const VehicleSpawnerPlacement>(placement);
+    };
+    auto preloadDamageAction=[&](const std::string& name){
+        if(out.damageDepots.count(name)||out.damageSpawners.count(name))return;
+        const auto& o=catalog.objects.at(name);
+        if(o.supply){
+            auto& node=out.damageDepots[name];node.name=name;node.type=o.type;
+            node.supply=o.supply;node.properties=o.properties;
+        }else if(o.spawner){
+            out.damageSpawners[name]=placementFor(name,{},nullptr,0,matrix_identity_float4x4,-1);
+            pendingSpawnTemplates.insert(name);
+        }
     };
     std::map<std::string,bool> modelHasVariantTrees;
     std::map<std::string,std::shared_ptr<const VehicleVariantTrees>> sharedVariantTrees;
@@ -1260,14 +1532,21 @@ VehicleModels VehicleModels::load(Vfs& assets,const std::string& prefix,const st
             if(it==catalog.objects.end()){++out.omitted["missing template: "+name];return;}
             const auto& o=it->second;
             if(catalog.invalid.count(name))throw std::runtime_error(catalog.invalid.at(name));
+            if(!out.effectBindings->actions.empty()){
+                auto actions=out.effectBindings->actions.find(name);
+                if(actions!=out.effectBindings->actions.end())
+                    for(const auto& [hp,entries]:actions->second)
+                        for(const auto& entry:entries)preloadDamageAction(entry.name);
+            }
             // Emitters, particle effects, audio and soldier respawn controllers
             // have no static vehicle model and are not simulated by this loader.
-            const bool dynamicLeaf=o.type=="effectbundle"||o.type=="emitter"||o.type=="spriteparticle"||o.type=="soldierspawn"||o.type=="sound";
+            const bool dynamicLeaf=o.type=="effectbundle"||o.type=="emitter"||o.type=="spriteparticle"||
+                o.type=="soldierspawn"||o.type=="sound"||o.type=="light"||o.type=="lensflare";
             if(dynamicLeaf){
-                if(parent>=0&&model.nodes[parent].type=="lodobject"){
-                    // getChild0x7db00 indexes the authored array directly.
-                    // Particle/audio consumers own these live components, but
-                    // their LOD slots still exist when they have no mesh.
+                if(parent>=0&&(model.nodes[parent].type=="lodobject"||model.nodes[parent].type=="animatedbundle")){
+                    // A meshless child can still select an authored LOD slot
+                    // or provide a useAsBone attachment. Its emitter and audio
+                    // are owned by the corresponding presentation systems.
                     VehicleNode leaf;leaf.authoredName=o.authoredName;leaf.name=name;leaf.type=o.type;leaf.source=o.source;leaf.sourceLine=o.sourceLine;
                     leaf.parent=parent;leaf.relative=relative;leaf.model=originalMatrixMultiply(relative,model.nodes[parent].model);
                     leaf.properties=o.properties;model.nodes.push_back(std::move(leaf));
@@ -1411,8 +1690,9 @@ VehicleModels VehicleModels::load(Vfs& assets,const std::string& prefix,const st
                 demand(used==it->second.size()&&std::isfinite(value),"Invalid firearm dummy physics flag");
                 return value==1;
             };
-            if(!enabled("hascollisionphysics")||enabled("hasmobilephysics")||
-                    enabled("hasresponsephysics")||enabled("haspointphysics"))return;
+            // A response surface on a fixed dummy belongs to the already
+            // mounted collision graph. It does not make the dummy mobile.
+            if(!enabled("hascollisionphysics")||enabled("hasmobilephysics")||enabled("haspointphysics"))return;
             for(size_t n=0;n<std::max<size_t>(1,o.muzzlePositions.size());++n){
                 M4 muzzle=matrix_identity_float4x4;
                 if(!o.muzzlePositions.empty())muzzle.columns[3].xyz=originalConsoleVector3(o.muzzlePositions[n]);
@@ -1436,7 +1716,8 @@ VehicleModels VehicleModels::load(Vfs& assets,const std::string& prefix,const st
             }
             const auto& g=found->second;
             if(g.file.empty())return;
-            if(g.type!="standardmesh"&&g.type!="treemesh"){report("unsupported geometry "+g.type);return;}
+            if(g.type!="standardmesh"&&g.type!="treemesh"&&g.type!="animatedmesh"){report("unsupported geometry "+g.type);return;}
+            if(g.type=="animatedmesh")node.animatedSkin=g.skin;
             const auto path=resolveGeometryFile(assets,prefix,g.file,g.type=="treemesh");
             if(!out.meshes.count(path))try{
                 out.meshes.emplace(path,mesh(assets,path,true,levelTextures));
@@ -1719,7 +2000,7 @@ VehicleModels VehicleModels::load(Vfs& assets,const std::string& prefix,const st
         for(const auto& n:nested){
             if(!templateOnly&&!parentIdentity)parentIdentity=std::make_shared<VehicleSpawnerPlacement>();
             pendingSpawnTemplates.insert(n.name);
-            model.spawnChildren.push_back(placementFor(n.name,templateOnly?0:team,
+            model.spawnChildren.push_back(placementFor(n.name,{},
                 templateOnly?std::shared_ptr<const VehicleSpawnerPlacement>{}:parentIdentity,n.parent,n.relative,-1));
         }
         model.updateTransforms();
@@ -1728,7 +2009,8 @@ VehicleModels VehicleModels::load(Vfs& assets,const std::string& prefix,const st
             for(const auto* key:{"projectiletemplate","setprojectiletemplate"})if(auto p=properties.find(key);p!=properties.end()){
                 const auto target=canonical(p->second);auto found=catalog.objects.find(target);
                 if(found!=catalog.objects.end()&&found->second.type=="playercontrolobject")pendingWeaponTargets.insert(target);
-                if(found!=catalog.objects.end()&&found->second.type=="projectile")projectileChildren(target);
+                if(found!=catalog.objects.end()&&(found->second.type=="projectile"||found->second.spawner))
+                    projectileChildren(target);
             }
         }
         };
@@ -1747,12 +2029,13 @@ VehicleModels VehicleModels::load(Vfs& assets,const std::string& prefix,const st
             for(unsigned seed=1;seed<count;++seed) {
                 ordinal=seed;unsigned first=0;buildTree(ordinal,first);
                 demand(first==count,"Vehicle child alternatives change their first draw: "+vehicleName);
-                // Children are paired in authored order. Their identity and
-                // type are shared, but each branch can place them differently.
-                demand(initialNested.size()==nested.size(),"Vehicle variants change the nested ObjectSpawner list: "+vehicleName);
-                for(size_t i=0;i<nested.size();++i) {
+                // A variant may select a different factory, not just a different
+                // offset. Defer its initial slots until the real instance draws
+                // its branch, just as we already do for respawned instances.
+                if(initialNested.size()!=nested.size())trees->variantSpawners=true;
+                for(size_t i=0;i<std::min(initialNested.size(),nested.size());++i) {
                     const auto& a=initialNested[i];const auto& b=nested[i];
-                    demand(a.name==b.name,"Vehicle variant changes nested ObjectSpawner type: "+vehicleName);
+                    if(a.name!=b.name){trees->variantSpawners=true;continue;}
                     if(a.parent==b.parent&&simd_equal(a.relative,b.relative)&&simd_equal(a.pose,b.pose))
                         model.spawnChildren[i]=trees->outcomes.front().model.spawnChildren[i];
                 }
@@ -1768,6 +2051,9 @@ VehicleModels VehicleModels::load(Vfs& assets,const std::string& prefix,const st
             if(placement)out.spawnTemplates.emplace(vehicleName,std::move(model));
             else out.weaponTargets.emplace(vehicleName,std::move(model));
             return;
+        }
+        if(model.variantTrees&&model.variantTrees->variantSpawners){
+            out.vehicles.push_back(std::move(model));return;
         }
         auto children=model.spawnChildren;out.vehicles.push_back(std::move(model));
         for(size_t n=0;n<nested.size();++n)spawn(children[n],nested[n].pose,depth+1,{},"",0);
@@ -1873,13 +2159,31 @@ VehicleModels VehicleModels::load(Vfs& assets,const std::string& prefix,const st
         if(!levelAudit)return out;
     }
 #endif
+    // StaticObjects can attach factories below ordinary scenery. Keep that
+    // scenery static and give only its factories to the world. This avoids
+    // duplicating a large scenery collision mesh as a mobile vehicle body.
+    if(bindings.staticScene)for(const auto& object:bindings.staticScene->objects){
+        if(object.type!="objectspawner")continue;
+        auto found=catalog.objects.find(object.name);
+        if(found==catalog.objects.end()||!found->second.spawner)continue;
+        pendingSpawnTemplates.insert(object.name);
+        out.unspawnedPlacements.push_back(placementFor(object.name,{},{},0,object.world,-1));
+    }
     // A directly placed structure has no synthetic spawner or respawn
     // timer. Its own spawners, Armor and attached supplies use the same
     // graph and runtime as all other directly placed objects.
+    auto placeDirect=[&](const Placement& item,const M4& pose,unsigned team){
+        const auto start=out.vehicles.size();
+        spawn({},pose,0,{},item.name,team);
+        // The direct model is inserted before its independently spawned
+        // children. Leave those children, their spawners and physics intact.
+        if(!item.visible&&start<out.vehicles.size())
+            for(auto& node:out.vehicles[start].nodes)node.properties["createinvisible"]="1";
+    };
     for(const auto& item:bindings.liveStructures){
         const auto pose=placementTransform(item.position,item.rotation,item.scale);
         demand(catalog.objects.count(item.name),"Missing live structure "+item.name);
-        spawn({},pose,0,{},item.name,0);
+        placeDirect(item,pose,0);
     }
     for(const auto& s:placements){
         auto pose=placementTransform(s.pose.position,s.pose.rotation,s.pose.scale);
@@ -1889,7 +2193,7 @@ VehicleModels VehicleModels::load(Vfs& assets,const std::string& prefix,const st
             continue;
         }
         if(placed!=catalog.objects.end()&&placed->second.type!="objectspawner"){
-            spawn({},pose,0,{},s.pose.name,s.team);continue;
+            placeDirect(s.pose,pose,s.team.value_or(0));continue;
         }
         pendingSpawnTemplates.insert(s.pose.name);
         auto placement=placementFor(s.pose.name,s.team,{},0,pose,s.groupId);
@@ -1904,12 +2208,13 @@ VehicleModels VehicleModels::load(Vfs& assets,const std::string& prefix,const st
         if(!visitedKitObjects.insert(name).second)return;
         auto found=catalog.objects.find(name);if(found==catalog.objects.end())return;
         const auto& object=found->second;
-        if(object.type=="handfirearms")for(const auto* key:{"projectiletemplate","setprojectiletemplate"})
+        if(object.type=="handfirearms"||object.type=="firearms")for(const auto* key:{"projectiletemplate","setprojectiletemplate"})
             if(auto target=object.properties.find(key);target!=object.properties.end()){
                 const auto id=canonical(target->second);auto p=catalog.objects.find(id);
-                if(p!=catalog.objects.end()&&p->second.type=="projectile")projectileChildren(id);
-                else if(p!=catalog.objects.end()&&p->second.type=="playercontrolobject"&&bindings.accepts&&
-                        bindings.accepts(name.c_str(),id.c_str(),"itemvehicle"))pendingWeaponTargets.insert(id);
+                if(p!=catalog.objects.end()&&(p->second.type=="projectile"||p->second.spawner))projectileChildren(id);
+                else if(p!=catalog.objects.end()&&p->second.type=="playercontrolobject"&&
+                        (object.type=="firearms"||(bindings.accepts&&bindings.accepts(name.c_str(),id.c_str(),"itemvehicle"))))
+                    pendingWeaponTargets.insert(id);
             }
         for(size_t i=0;i<object.children.size();++i){
             const auto& child=object.children[i];
@@ -1926,18 +2231,41 @@ VehicleModels VehicleModels::load(Vfs& assets,const std::string& prefix,const st
     };
     for(const auto& model:out.vehicles)placedKit(model.name);
     for(const auto& name:bindings.preloads)placedKit(name);
-    // Same bounded Init Game.setKit projection used by KitMenuProfile;
-    // do not load menu textures or require a Kit in an object-only fixture.
-    const auto init=(std::filesystem::path(prefix)/"init.con").generic_string();
-    if(assets.contains(init))for(const auto& [key,args]:commands(assets.text(init)))if(key=="game.setkit"){
-        const auto words=originalConsoleArguments(args);
-        demand(words.size()==3,"Invalid level Kit reference while collecting projectile spawners");
-        kitChildren(canonical(words[2]));
+    // Follow exactly the kit branches selected by this session. Their
+    // projectile spawners use the same object catalogue as the placed kits.
+    out.roster=initialMode.roster?initialMode.roster:LevelSoldierRoster::loadInit(assets,prefix);
+    // Only now have Init, shared declarations, static objects and all mode
+    // branches registered their templates. Keep Game's authored names, but
+    // do not offer a nonexistent template to the HUD or spawn transaction.
+    // Slots retain their original numbers, including valid extra classes.
+    std::shared_ptr<LevelSoldierRoster> available;
+    for(const auto& [slot,name]:out.roster->kits){
+        const auto id=canonical(name);
+        if(catalog.objects.count(id)){kitChildren(id);continue;}
+        if(!available)available=std::make_shared<LevelSoldierRoster>(*out.roster);
+        available->kits.erase(slot);
+        out.consoleWarnings.push_back(prefix+": Game.setKit "+std::to_string(slot.first)+" "+
+            std::to_string(slot.second)+" references undeclared template "+name);
     }
+    if(available)out.roster=std::move(available);
+#ifdef OPENBF42_COMPONENT_TEST
+    // The archive audit constructs every firearm, including those not used
+    // on this map. Follow their actual targets without spawning instances.
+    if(std::getenv("OB42_AI_PROJECTILES"))
+        for(const auto& [name,obj]:catalog.objects)
+            if(obj.type=="firearms"||obj.type=="handfirearms")kitChildren(name);
+#endif
     // Preload only alternatives referenced by the already loaded original
     // ObjectSpawner catalogue. This does not add initial world instances or
     // execute a second script scan. Nested spawner declarations remain inert.
-    while(!pendingSpawnTemplates.empty()){
+    // A weapon can create a PCO which in turn has child or damage
+    // spawners. Drain both queues until their transitive closure is loaded.
+    while(!pendingSpawnTemplates.empty()||!pendingWeaponTargets.empty()){
+        if(pendingSpawnTemplates.empty()){
+            auto target=*pendingWeaponTargets.begin();pendingWeaponTargets.erase(pendingWeaponTargets.begin());
+            if(!out.weaponTargets.count(target))spawn({},matrix_identity_float4x4,0,target,"",0);
+            continue;
+        }
         auto name=*pendingSpawnTemplates.begin();pendingSpawnTemplates.erase(pendingSpawnTemplates.begin());
         if(!visitedSpawnTemplates.insert(name).second)continue;
         const auto& object=catalog.objects.at(name);demand(bool(object.spawner),"Missing reachable spawner definition");
@@ -1946,17 +2274,22 @@ VehicleModels VehicleModels::load(Vfs& assets,const std::string& prefix,const st
             spawn(placementFor(name,unsigned(team),{},0,matrix_identity_float4x4,-1),matrix_identity_float4x4,0,target,"",0);
         }
     }
-    // FireArms::fireBarrel creates a PCO with the ordinary GameServer factory.
-    // Keep this reachable-target projection on that same graph/mesh path;
-    // there is no fabricated ObjectSpawner or Projectile replacement.
-    while(!pendingWeaponTargets.empty()){
-        auto target=*pendingWeaponTargets.begin();pendingWeaponTargets.erase(pendingWeaponTargets.begin());
-        if(!out.weaponTargets.count(target))spawn({},matrix_identity_float4x4,0,target,"",0);
-    }
     // Reuse this ordered declaration catalogue for ControlPoint render trees.
     // Geometry replacements are metadata; they do not spawn vehicles or add a
-    // second object scanner. The selected game-mode placement remains Conquest.
-    for(const auto& [name,object]:catalog.objects)if(object.type=="controlpoint") {
+    // second object scanner. Only the host's selected bases request flags.
+    std::set<std::string> flagTrees;
+    for(const auto& point:initialMode.points)flagTrees.insert(canonical(point.name));
+    if(out.levelSpawns){
+        for(const auto& control:out.levelSpawns->controls)flagTrees.insert(control.pose.name);
+        for(const auto& base:out.levelSpawns->bases){
+            flagTrees.insert(base.base);flagTrees.insert(base.flag);
+        }
+    }
+    // Standalone catalogues can be queried later without a chosen mode.
+    // A hosted game instantiates only the actual placements. Shared scripts
+    // often declare unused objectives for a different game mode.
+    const bool allControls=!hosting||initialMode.startupScript.empty();
+    for(const auto& [name,object]:catalog.objects)if((allControls&&object.type=="controlpoint")||flagTrees.count(name)) {
         VehicleModels::ControlPointRender render;render.model.name=name;
         auto geometryNode=[&](VehicleNode& node,const std::string& key) {
             if(key.empty())return;
@@ -1970,21 +2303,29 @@ VehicleModels VehicleModels::load(Vfs& assets,const std::string& prefix,const st
                 return;
             }
             const auto& g=found->second;
-            demand(g.type=="standardmesh"||g.type=="animatedmesh","Unsupported control-point geometry type");
-            const auto path=resolveGeometryFile(assets,prefix,g.file);
+            const bool tree=g.type=="treemesh";
+            demand(g.type=="standardmesh"||g.type=="animatedmesh"||tree,"Unsupported control-point geometry type: "+g.type+" "+key+" on "+node.name);
+            const auto path=resolveGeometryFile(assets,prefix,g.file,tree);
             if(!out.meshes.count(path))out.meshes.emplace(path,mesh(assets,path,false,levelTextures));
-            node.mesh=path;node.meshScale=g.scale;node.standardGeometryFile=g.type=="standardmesh"?std::optional<std::string>{g.authoredFile}:std::nullopt;
+            node.mesh=path;node.meshScale=g.scale;node.standardGeometryFile=g.type!="animatedmesh"?std::optional<std::string>{g.authoredFile}:std::nullopt;
             node.animatedSkin=g.type=="animatedmesh"?g.skin:std::string{};
         };
         std::function<void(const std::string&,int,M4,unsigned)> add;
         add=[&](const std::string& name,int parent,M4 relative,unsigned depth) {
             demand(depth<32,"Control-point template recursion");const auto& object=catalog.objects.at(name);
             if(catalog.invalid.count(name))throw std::runtime_error(catalog.invalid.at(name));
-            demand(object.type=="controlpoint"||object.type=="animatedbundle"||object.type=="simpleobject"||object.type=="bundle",("Unsupported control-point child: "+object.type).c_str());
+            demand(object.type=="controlpoint"||object.type=="flagbase"||object.type=="flag"||object.type=="animatedbundle"||object.type=="simpleobject"||object.type=="bundle"||object.type=="areaobject",("Unsupported control-point child: "+object.type).c_str());
             VehicleNode node;node.name=name;node.type=object.type;node.source=object.source;node.sourceLine=object.sourceLine;
             node.parent=parent;node.relative=relative;node.properties=object.properties;node.soundScripts=object.soundScripts;node.collisionGroups=object.collisionGroups;
+            if(object.type=="areaobject")render.areas.emplace(render.model.nodes.size(),object.areaCommands);
             geometryNode(node,object.geometry);int index=int(render.model.nodes.size());render.model.nodes.push_back(std::move(node));
-            for(const auto& child:object.children)add(child.name,index,placementTransform(child.position,child.rotation,child.scale),depth+1);
+            for(const auto& child:object.children){
+                if(!catalog.objects.count(child.name)){
+                    ++out.omitted[object.source+":"+std::to_string(object.sourceLine)+": missing control-point child "+child.name+" on "+name];
+                    continue;
+                }
+                add(child.name,index,placementTransform(child.position,child.rotation,child.scale),depth+1);
+            }
         };
         add(name,-1,matrix_identity_float4x4,0);render.model.updateTransforms();
         if(render.model.nodes.size()>1&&render.model.nodes[1].type=="animatedbundle")for(const auto& [team,geometry]:object.teamGeometry) {
@@ -1993,34 +2334,81 @@ VehicleModels VehicleModels::load(Vfs& assets,const std::string& prefix,const st
         }
         out.controlPoints.emplace(name,std::move(render));
     }
+    // Emitters also reference live rigid objects. Collect those explicitly
+    // from the resolved templates, without treating arbitrary scenery as debris.
+    std::set<std::string> rigidTargets;
+    for(const auto& [id,def]:out.effectBindings->definitions)if(def.type=="emitter"){
+        auto target=def.properties.find("template");
+        if(target!=def.properties.end())rigidTargets.insert(canonical(target->second));
+    }
     for(const auto& [name,object]:catalog.objects){
-        if(!object.properties.count("destroyed"))continue;
+        const bool targeted=(object.type=="simpleobject"||object.type=="bundle"||object.type=="animatedbundle")
+            &&rigidTargets.count(name);
+        if(!targeted&&!object.properties.count("destroyed"))continue;
+        // Destruction metadata on an emitter does not turn the emitter
+        // itself into a rigid particle. Its template identifies the target.
+        if(object.type=="emitter"||object.type=="effectbundle"||object.type=="spriteparticle"||
+           object.type=="particle"||object.type=="dummyobject")continue;
         try {
-            if(std::stof(object.properties.at("destroyed"))==0)continue;
+            if(!targeted&&std::stof(object.properties.at("destroyed"))==0)continue;
             if(catalog.invalid.count(name))throw std::runtime_error(catalog.invalid.at(name));
-            demand(object.type=="simpleobject"||object.type=="bundle",("Unrecovered emitted object class "+object.type).c_str());
-            demand(object.children.empty(),"Emitted object descendants are not recovered");
-            demand(!object.geometry.empty(),"Emitted object has no authored geometry");
-            auto match=catalog.geometries.find(object.geometry);
-            if(match==catalog.geometries.end()){
-                // Certain FH debris declarations cite the StandardMesh file
-                // rather than its template. Never guess between variations.
-                for(auto it=catalog.geometries.begin();it!=catalog.geometries.end();++it){
-                    if(it->second.type!="standardmesh"||it->second.file!=object.geometry)continue;
-                    demand(match==catalog.geometries.end(),"Ambiguous emitted mesh filename: "+object.geometry);
-                    match=it;
+            VehicleModel model;model.name=name;
+            std::set<std::string> ancestry;
+            std::function<void(const std::string&,int,const M4&)> append;
+            append=[&](const std::string& id,int parent,const M4& relative){
+                demand(ancestry.size()<32&&ancestry.insert(id).second,"Cycle in emitted object graph");
+                struct Pop {
+                    std::set<std::string>& stack;
+                    const std::string& name;
+                    ~Pop(){stack.erase(name);}
+                } pop{ancestry,id};
+                const auto& current=catalog.objects.at(id);
+                const auto& type=current.type;
+                const bool effect=type=="effectbundle"||type=="emitter";
+                const bool ordinary=type=="simpleobject"||type=="bundle"||type=="animatedbundle";
+                demand(ordinary||(parent>=0&&(effect||type=="floatingbundle"||type=="spring"||type=="dummyobject")),
+                    ("Unsupported emitted component "+id+" ("+type+")").c_str());
+                VehicleNode node;node.name=id;node.type=type;node.source=current.source;node.sourceLine=current.sourceLine;
+                node.parent=parent;node.relative=relative;
+                node.properties=current.properties;node.collisionGroups=current.collisionGroups;
+                node.soundScripts=current.soundScripts;
+                if(!current.geometry.empty()&&!effect){
+                    auto match=catalog.geometries.find(current.geometry);
+                    if(match==catalog.geometries.end()){
+                        // Some original debris names refer directly to a mesh file.
+                        for(auto it=catalog.geometries.begin();it!=catalog.geometries.end();++it){
+                            if(it->second.type!="standardmesh"||it->second.file!=current.geometry)continue;
+                            demand(match==catalog.geometries.end(),"Ambiguous emitted mesh filename: "+current.geometry);
+                            match=it;
+                        }
+                        demand(match!=catalog.geometries.end(),"Missing emitted geometry: "+current.geometry);
+                    }
+                    const auto& geo=match->second;
+                    demand(geo.type=="standardmesh"||geo.type=="animatedmesh","Unsupported emitted mesh: "+geo.type);
+                    node.mesh=resolveGeometryFile(assets,prefix,geo.file);
+                    demand(assets.contains(node.mesh),"Missing emitted mesh file: "+geo.file);
+                    node.meshScale=geo.scale;
+                    if(geo.type=="animatedmesh")node.animatedSkin=geo.skin;
+                    else node.standardGeometryFile=geo.authoredFile;
                 }
-                demand(match!=catalog.geometries.end(),"Missing emitted geometry: "+object.geometry);
-                demand(assets.contains(resolveGeometryFile(assets,prefix,match->second.file)),
-                    "Missing emitted mesh file: "+object.geometry);
-                out.consoleWarnings.push_back("Resolved emitted mesh filename "+object.geometry+" to "+match->first);
-            }
-            const auto& geometry=match->second;
-            demand(geometry.type=="standardmesh","Emitted object requires original StandardMesh");
-            VehicleModel model;model.name=name;VehicleNode node;node.name=name;node.type=object.type;node.source=object.source;node.sourceLine=object.sourceLine;
-            node.properties=object.properties;node.meshScale=geometry.scale;node.collisionGroups=object.collisionGroups;
-            const auto path=resolveGeometryFile(assets,prefix,geometry.file);
-            node.mesh=path;if(geometry.type=="standardmesh")node.standardGeometryFile=geometry.authoredFile;model.nodes.push_back(std::move(node));out.emittedObjects.emplace(name,std::move(model));
+                const int index=int(model.nodes.size());
+                model.nodes.push_back(std::move(node));
+                // An effect owns its own emitter tree. Keep just its attachment
+                // transform here so the particle graph creates each source once.
+                if(!effect)for(const auto& child:current.children){
+                    auto size=model.nodes.size();
+                    try{append(child.name,index,placementTransform(child.position,child.rotation,child.scale));}
+                    catch(const std::bad_alloc&){throw;}
+                    catch(const std::exception& error){
+                        model.nodes.resize(size);
+                        out.consoleWarnings.push_back(id+" emitted child "+child.name+": "+error.what());
+                    }
+                }
+            };
+            append(name,-1,matrix_identity_float4x4);
+            demand(model.nodes.size()>1||!model.nodes.front().mesh.empty(),"Emitted object has no authored geometry or effects");
+            model.updateTransforms();
+            out.emittedObjects.emplace(name,std::move(model));
         }catch(const std::exception& e){out.emittedObjectIssues[name]=object.source+":"+std::to_string(object.sourceLine)+": "+name+": "+e.what();}
     }
     return out;

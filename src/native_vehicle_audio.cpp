@@ -207,7 +207,7 @@ void NativeVehicleAudio::configureGameplay(GameplaySoundBank bank,const Animatio
 void NativeVehicleAudio::configureAmbient(AmbientSoundCatalog catalog,const Scene& scene){std::lock_guard<std::mutex> lock(sceneMutex);ambient=std::make_unique<AmbientSoundState>(std::move(catalog),scene);}
 void NativeVehicleAudio::configureFlags(ConquestFlagSoundCatalog catalog){std::lock_guard<std::mutex> lock(sceneMutex);if(flags&&gameplay)flags->stop(*gameplay);flags=std::make_unique<ConquestFlagSounds>(std::move(catalog));}
 void NativeVehicleAudio::initializeFlags(){std::lock_guard<std::mutex> lock(sceneMutex);if(flags&&gameplay)flags->initialize(*gameplay);}
-void NativeVehicleAudio::updateAmbientFrame(V3 camera){std::lock_guard<std::mutex> lock(sceneMutex);if(ambient&&gameplay)ambient->frame(camera,*gameplay);}
+void NativeVehicleAudio::updateAmbientFrame(V3 camera){std::lock_guard<std::mutex> lock(sceneMutex);if(flags&&gameplay)flags->frame(camera,*gameplay);if(ambient&&gameplay)ambient->frame(camera,*gameplay);}
 void NativeVehicleAudio::sampleScenerySounds(const SceneAnimation& animation){std::lock_guard<std::mutex> lock(sceneMutex);if(ambient&&gameplay)ambient->sampleRotations(animation,*gameplay);}
 void NativeVehicleAudio::enableSourceDiagnostics(const std::string& path){
     std::lock_guard<std::mutex> lock(sceneMutex);sourceLog.close();sourceLog.clear();loggedSources.clear();sourceLog.open(path,std::ios::out|std::ios::trunc);

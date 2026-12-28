@@ -103,12 +103,19 @@ Image decodeDDSForUpload(const Bytes& bytes,uint32_t limit) {
     });
     return image;
 }
-std::vector<Image> decodeDDSMipmaps(const Bytes& bytes) {
-    std::vector<Image> images{decodeDDS(bytes)};
+static std::vector<Image> readLevels(const Bytes& bytes,uint32_t tile) {
+    std::vector<Image> images;
     auto u32=[&](size_t at){Reader r{bytes};r.skip(at);return r.u32();};
     uint32_t flags=u32(8),count=flags&0x20000?u32(28):1;
     demand(count>=1&&count<=14,"Invalid DDS mip count");
-    uint32_t w=images[0].width,h=images[0].height;
+    demand(u32(0)==0x20534444&&u32(4)==124&&u32(76)==32,"Not a DDS texture");
+    uint32_t w=u32(16),h=u32(12);
+    demand(w>0&&h>0&&w<=8192&&h<=8192&&uint64_t(w)*h<=16777216,"DDS dimensions exceed limit");
+    if(!tile)images.push_back(decodeDDS(bytes));
+    else if(count==1||std::max(w,h)/2<tile){
+        images.push_back(decodeDDSForUpload(bytes,tile*2));
+        return images;
+    }
     bool compressed=u32(80)&4;uint32_t code=u32(84),bits=u32(88);
     auto size=[&](uint32_t width,uint32_t height,bool base) -> size_t {
         if(compressed)return size_t((width+3)/4)*((height+3)/4)*(code==0x31545844?8:16);
@@ -120,12 +127,23 @@ std::vector<Image> decodeDDSMipmaps(const Bytes& bytes) {
         demand(w>1||h>1,"DDS mip chain extends beyond one pixel");
         w=std::max(w/2,1u);h=std::max(h/2,1u);size_t length=size(w,h,false);
         demand(offset<=bytes.size()&&length<=bytes.size()-offset,"Truncated DDS mip level");
+        if(tile&&level+1<count&&std::max(w,h)/2>=tile){offset+=length;continue;}
         Bytes image(bytes.begin(),bytes.begin()+128);
         auto put=[&](size_t at,uint32_t value){for(unsigned i=0;i<4;++i)image[at+i]=uint8_t(value>>(8*i));};
         put(12,h);put(16,w);put(20,compressed?uint32_t(length):w*(bits/8));put(28,1);
         image.insert(image.end(),bytes.begin()+offset,bytes.begin()+offset+length);
-        images.push_back(decodeDDS(image));offset+=length;
+        images.push_back(tile?decodeDDSForUpload(image,tile*2):decodeDDS(image));
+        if(tile)break;
+        offset+=length;
     }
     return images;
+}
+std::vector<Image> decodeDDSMipmaps(const Bytes& bytes) {
+    return readLevels(bytes,0);
+}
+Image decodeDDSForTile(const Bytes& bytes,uint32_t side) {
+    demand(side>0&&side<=8192,"Invalid DDS tile size");
+    auto mip=readLevels(bytes,side);
+    return std::move(mip.front());
 }
 }

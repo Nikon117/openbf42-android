@@ -48,6 +48,7 @@ void AiHostedBotLives::killed(SoldierPlayerOwner& owner,bool endGame){
     PlayerFreeCamera::validateDeath(controlled,speed);
     respawn_.killed(owner.player);
     auto& inventory=world_.inventoryWorld();
+    if(!endGame)inventory.presentSoldierDeath(actor);
     if(inventory.playerScored)inventory.playerScored(owner.player.id,owner.player.team,endGame?4u:actor.deathScoreEvent());
     inventory.dropIndependentPlayerKit(owner);
     SoldierDeathCamera placement;placement.begin(controlled,speed,{0,0,0});

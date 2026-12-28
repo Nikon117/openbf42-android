@@ -53,6 +53,10 @@ struct VehicleProjectileDefinition {
 bool supportsLocalPooledProjectileBody(const VehicleProjectileDefinition&);
 struct VehicleWeaponDefinition {
     std::string name,source,projectile,tracer,barrelEffect,input="c_pifire";
+    unsigned fireInput=8; // c_PIFire, or a different authored button.
+    int reloadInput=24; // c_PIReload
+    struct ChildFirearm {std::string name;M4 relative=matrix_identity_float4x4;};
+    std::vector<ChildFirearm> childFirearms;
     // getName preserves spelling even though template lookup is case-insensitive.
     // initProjectilePool has exact, case-sensitive ExpPack/Landmine comparisons.
     std::string authoredName;
@@ -96,7 +100,7 @@ struct VehicleWeaponDefinition {
     bool fireInCameraDof=false;
     bool fireOnce=false,altFireOnce=false; // FireArmsTemplate+0x2d8/+0x2d9.
     bool velocityDependentOnHeat=false;
-    bool autoReload=false,startUnloaded=false,reloadOnlyWhenEmpty=false;
+    bool autoReload=false,startUnloaded=false,reloadOnlyWhenEmpty=false,autoFire=false;
     bool discardPartialMagazine=true; // FireArmsTemplate constructor +0x3da.
     bool disableWhenFired=false; // Template+0x3f2 disables dummy children at fire completion.
     bool hasMag=true; // Template+0x34c, ammunition HUD metadata, not magazine allocation.
@@ -259,7 +263,7 @@ public:
         if(!source.sharedMagazines_)source.sharedMagazines_=std::make_shared<std::deque<int>>(source.magazines_);
         sharedMagazines_=source.sharedMagazines_;
     }
-    int ammo() const{return rounds().front();}
+    int ammo() const{return rounds().empty()?0:rounds().front();}
     int totalAmmo() const;
     // Loose-ammunition pickups top up the live pool without inserting a magazine.
     bool spendLooseRound();
@@ -322,7 +326,8 @@ float originalProjectileDamage(const VehicleProjectileDefinition&,const DamageMa
 struct VehicleProjectileCollisionAction {
     bool notify=false,reset=false,continueResponse=false;
 };
-// Projectile::handleCollision ordinary non-sticky branch. The caller delivers
+// Projectile::handleCollision handles object attachment before ordinary terrain reset.
+// The caller delivers
 // notify before reset, and owns server direct/radial damage and material FX.
 VehicleProjectileCollisionAction originalProjectileCollision(const VehicleProjectileDefinition&,
     bool active,bool objectHit,bool soldierHit,bool soldierImmune,int targetMaterial);

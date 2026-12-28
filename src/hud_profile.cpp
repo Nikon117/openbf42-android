@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "vehicle_console_enums.hpp"
 #include "hud_profile.hpp"
+#include "conquest.hpp"
 #include "gameplay_hud_layout.hpp"
 #include "console_reused_float.hpp"
 #include "binary.hpp"
@@ -15,7 +16,6 @@
 namespace bf {
 namespace {
 std::string trim(std::string s){const auto a=s.find_first_not_of(" \r\n\t");if(a==std::string::npos)return {};s=s.substr(a,s.find_last_not_of(" \r\n\t")-a+1);if(s.size()>=2&&s.front()=='"'&&s.back()=='"')s=s.substr(1,s.size()-2);return s;}
-template<class F>void commands(const std::string& text,F f){std::istringstream lines(text);std::string line;bool comment=false;while(std::getline(lines,line)){std::istringstream in(line);std::string cmd;in>>cmd;cmd=canonical(cmd);if(cmd=="beginrem"){comment=true;continue;}if(cmd=="endrem"){comment=false;continue;}if(comment||cmd.empty()||cmd=="rem")continue;std::string args;std::getline(in,args);f(cmd,trim(args));}}
 using Fields=std::map<std::string,std::string>;
 std::map<std::string,Fields> hudTemplates(Vfs& files,const std::string& level,const std::set<std::string>& wanted) {
     std::map<std::string,Fields> result;Fields* active=nullptr;
@@ -56,6 +56,7 @@ std::map<std::string,Fields> hudTemplates(Vfs& files,const std::string& level,co
     std::vector<AiObjectConEntry> sources;
     for(const auto& name:files.names())if(name.rfind("objects/",0)==0)sources.push_back({name,true});
     for(const auto& name:originalAiObjectConOrder("",sources,false))console.run({name});
+    runLevelStaticObjects(files,level,console);
     return result;
 }
 std::string value(const Fields& fields,const char* key){auto i=fields.find(key);demand(i!=fields.end(),"Original kit/soldier HUD property missing");return i->second;}
@@ -66,15 +67,16 @@ std::string indexed(const Fields& fields,const char* key,int wanted){
     return found==fields.end()?std::string():found->second;
 }
 }
-KitMenuProfile KitMenuProfile::load(Vfs& v,const std::string& levelPrefix) {
-    auto prefix=canonical(levelPrefix);if(!prefix.empty()&&prefix.back()!='/')prefix+='/';KitMenuProfile profile;std::map<int,std::string> soldierNames;
-    commands(v.text(prefix+"init.con"),[&](auto cmd,auto args){
-        if(cmd=="game.setkit"){std::istringstream in(args);int team=0,index=-1;std::string name;demand(bool(in>>team>>index>>name),"Invalid original level kit binding");MenuKit kit;kit.objectTemplate=canonical(name);profile.teams[team].emplace(index,std::move(kit));}
-        else if(cmd=="game.setteamskin"){std::istringstream in(args);int team=0;std::string name;demand(bool(in>>team>>name),"Invalid original soldier binding");soldierNames[team]=canonical(name);}
-    });
+KitMenuProfile KitMenuProfile::load(Vfs& v,const std::string& levelPrefix,std::shared_ptr<const LevelSoldierRoster> roster) {
+    auto prefix=canonical(levelPrefix);if(!prefix.empty()&&prefix.back()=='/')prefix.pop_back();
+    if(!roster)roster=LevelSoldierRoster::loadInit(v,prefix);
+    KitMenuProfile profile;
+    std::map<int,std::string> soldierNames;
+    for(const auto& [team,name]:roster->skins)soldierNames.emplace(team,canonical(name));
+    for(const auto& [slot,name]:roster->kits)profile.teams[slot.first][slot.second].objectTemplate=canonical(name);
     std::set<std::string> wanted;for(const auto& [team,kits]:profile.teams)for(const auto& [i,k]:kits)wanted.insert(k.objectTemplate);
     for(const auto& [team,name]:soldierNames)wanted.insert(name);
-    const auto definitions=hudTemplates(v,prefix.substr(0,prefix.size()-1),wanted);
+    const auto definitions=hudTemplates(v,prefix,wanted);
     for(auto& [team,kits]:profile.teams)for(auto& [i,kit]:kits){const auto found=definitions.find(kit.objectTemplate);demand(found!=definitions.end()&&found->second.at("type")=="kit",("Original level kit template missing: "+kit.objectTemplate).c_str());const auto& f=found->second;kit.icon=indexed(f,"setkiticon",i);kit.name=indexed(f,"setkitname",i);kit.activeName=indexed(f,"setkitactivename",i);kit.healthEmpty=value(f,"sethealthbaricon");kit.healthFull=value(f,"sethealthbarfullicon");}
     for(const auto& [team,name]:soldierNames){const auto found=definitions.find(name);demand(found!=definitions.end(),"Original soldier HUD template missing");const auto& f=found->second;auto& icons=profile.soldiers[team];icons.teamFlag=value(f,"setteamflagicon");icons.pose={value(f,"setsoldierstandingicon"),value(f,"setsoldiercrouchicon"),value(f,"setsoldierproneicon")};}
     for(const auto& texture:profile.textures())(void)SpawnMenuProfile::textureAsset(v,texture);
@@ -302,8 +304,9 @@ SpawnMenuFrame HudProfile::paint(const HudView& state,const KitMenuProfile& kits
     view.numbers["ShowHealIcon"]=state.alive&&state.nearHealing;
     view.numbers["ShowReloadIcon"]=state.alive&&state.nearAmmunition;
     view.numbers["ShowRepairIcon"]=state.alive&&state.nearRepair;
-    view.numbers["ShowFlagIcon"]=state.nearCapturableFlag;
-    view.numbers["AxisFlagIcon"]=view.numbers["AlliedFlagIcon"]=0; // Conquest, no carried CTF flag.
+    view.numbers["ShowFlagIcon"]=state.nearCapturableFlag||state.carriedFlag!=0;
+    view.numbers["AxisFlagIcon"]=state.carriedFlag==1;
+    view.numbers["AlliedFlagIcon"]=state.carriedFlag==2;
     append(moveHudPanel(flag_.paint(view),edgeGutter));
     append(moveHudPanel(supply_.paint(view),edgeGutter));
     append(selection_.paint(view));

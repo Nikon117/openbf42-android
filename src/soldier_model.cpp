@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "soldier_model.hpp"
+#include "ai_startup.hpp"
+#include "level_object_scripts.hpp"
+#include <mutex>
 #include "soldier_kit_geometry.hpp"
 #include "geometry_scale.hpp"
 #include "binary.hpp"
@@ -12,55 +15,115 @@
 namespace bf {
 namespace {
 void demand(bool ok,const std::string& reason){if(!ok)throw std::runtime_error(reason);}
-struct Command {std::string key,args;size_t line;};
-std::vector<Command> commands(const std::string& text) {
-    std::istringstream in(text);std::string line;size_t n=0;bool block=false;std::vector<Command> out;
-    while(std::getline(in,line)) {
-        ++n;std::istringstream words(line);std::string key,args;words>>key;key=canonical(key);
-        if(key=="beginrem"){block=true;continue;}if(key=="endrem"){block=false;continue;}
-        if(block||key.empty()||key=="rem")continue;
-        std::getline(words,args);auto first=args.find_first_not_of(" \t\r");
-        if(first!=std::string::npos)args=args.substr(first,args.find_last_not_of(" \t\r")-first+1);else args.clear();
-        out.push_back({key,args,n});
-    }
-    demand(!block,"Unclosed soldier visual comment");return out;
-}
-std::string unquote(std::string value){if(value.size()>=2&&value.front()=='"'&&value.back()=='"')value=value.substr(1,value.size()-2);return value;}
 std::vector<std::string> words(const std::string& text){std::istringstream in(text);std::vector<std::string> out;std::string s;while(in>>s)out.push_back(s);return out;}
 float number(const std::string& text){size_t n;float f=std::stof(text,&n);demand(n==text.size()&&std::isfinite(f),"Nonliteral soldier visual number");return f;}
 int integer(const std::string& text){size_t n;int i=std::stoi(text,&n);demand(n==text.size(),"Nonliteral soldier visual integer");return i;}
 V3 vector(std::string text){std::replace(text.begin(),text.end(),'/',' ');auto v=words(text);demand(v.size()==3,"Invalid soldier visual vector");return {number(v[0]),number(v[1]),number(v[2])};}
 struct Child {SoldierVisualPart part;V3 position={0,0,0},rotation={0,0,0};};
 struct Object {std::string type,geometry,skeleton,source;std::vector<Child> children;std::map<std::string,std::string> properties;};
+void applySoldierProperty(Object& o,const std::string& prop,const std::string& args,
+        const std::vector<std::string>& w,const std::string& path){
+    if(prop=="createskeleton")o.skeleton=canonical(args);
+    else if(prop=="geometry"||prop=="setgeometry")o.geometry=canonical(args);
+    else if(prop=="addtemplate") {Child ch;ch.part.name=canonical(args);ch.part.source=path;ch.part.childIndex=o.children.size();o.children.push_back(ch);}
+    else if(prop=="setposition"||prop=="setrotation"||prop=="setisfirstpersonpart"||prop=="setlodvalue"||prop=="setrandomgeometries"||prop=="bindtoskeletonpart") {
+        demand(!o.children.empty(),"Soldier child property without child");auto& ch=o.children.back();
+        if(prop=="setposition")ch.position=vector(args);
+        else if(prop=="setrotation")ch.rotation=vector(args);
+        else if(prop=="setisfirstpersonpart"){ch.part.firstPerson=integer(args);demand(ch.part.firstPerson>=0&&ch.part.firstPerson<=2,"Unknown first-person part selector");}
+        else if(prop=="setlodvalue")ch.part.lodValue=number(args);
+        else if(prop=="setrandomgeometries"){int count=integer(args);demand(count>0&&count<256,"Invalid random geometry count");ch.part.randomVariants=unsigned(count);}
+        else {demand(w.size()==2,"Invalid skeleton binding");ch.part.boundBone=canonical(w[0]);std::replace(ch.part.boundBone.begin(),ch.part.boundBone.end(),'_',' ');ch.part.boundBoneCount=integer(w[1]);demand(ch.part.boundBoneCount>=0,"Negative skeleton binding count");}
+    }else o.properties[prop]=args; // Retain gameplay properties without evaluating them.
+}
 struct Geometry {std::string type,file,skin;V3 scale={1,1,1};bool dynamicShadow=false;};
+}
+struct SoldierSourceCache {
+    std::mutex mutex;
+    std::shared_ptr<const SoldierObjectSources> result;
+    LevelScriptMode mode;
+    std::string serverName,defaults;
+};
+std::shared_ptr<const SoldierObjectSources> soldierObjectSources(Vfs& assets){
+    // Parallel consumers share the same immutable snapshot. Archive mounts
+    // reset the owner, so data from a previous map cannot be used here.
+    auto cache=std::atomic_load(&assets.soldierSources_);
+    if(!cache){
+        auto fresh=std::make_shared<SoldierSourceCache>();
+        if(std::atomic_compare_exchange_strong(&assets.soldierSources_,&cache,fresh))cache=std::move(fresh);
+    }
+    std::lock_guard<std::mutex> guard(cache->mutex);
+    const auto& mode=assets.levelScriptMode;
+    if(cache->result&&cache->mode.role==mode.role&&cache->mode.gameplay==mode.gameplay&&
+       cache->serverName==mode.serverName&&cache->defaults==assets.levelScriptDefaults)return cache->result;
+    auto result=std::make_shared<SoldierObjectSources>();
+    // Project only declarations. The console owns comments, conditionals
+    // and nested runs. A comment in one file cannot hide another soldier.
+    AiStartupConsole index([&](const std::string& path)->std::optional<std::string>{
+        if(assets.contains(path))return assets.text(path);
+        return {};
+    },[&](const AiStartupCommand& c){
+        if(c.args.size()==2&&canonical(c.name)=="objecttemplate.create"){
+            const auto key=canonical(c.args[1]),path=originalArchivePath(c.source.file);
+            auto add=[&](auto& table){
+                auto& paths=table[key];
+                if(std::find(paths.begin(),paths.end(),path)==paths.end())paths.push_back(path);
+            };
+            add(result->declarations);
+            if(canonical(c.args[0])=="bfsoldier")add(result->soldiers);
+        }
+        return AiStartupCommandResult{AiStartupCommandStatus::Applied,{}};
+    });
+    index.relativePaths=true;index.constant=originalAiStartupConstant;
+    index.projectCommand=[](const auto& key){return key=="objecttemplate.create";};
+    index.readProperty=[&](const auto& key){return mode.readProperty(key);};
+    runLevelObjectScripts(assets,assets.levelPrefix(),index);
+    std::vector<AiObjectConEntry> files;
+    for(const auto& file:assets.names())if(file.rfind("objects/",0)==0)files.push_back({file,true});
+    for(const auto& file:originalAiObjectConOrder("",files,false))index.run({file,{"client"}});
+    runLevelStaticObjects(assets,assets.levelPrefix(),index);
+    cache->mode=mode;cache->serverName=mode.serverName;cache->defaults=assets.levelScriptDefaults;
+    return cache->result=std::move(result);
 }
 SoldierVisualDefinition SoldierVisualDefinition::load(Vfs& assets,const std::string& requested) {
     SoldierVisualDefinition out;out.name=canonical(requested);
-    std::map<std::string,std::vector<std::string>> declarationSources;
-    for(const auto& path:assets.names()) {
-        if(path.rfind("objects/",0)!=0||std::filesystem::path(path).filename()!="objects.con")continue;
-        for(const auto& c:commands(assets.text(path)))if(c.key=="objecttemplate.create") {
-            auto w=words(c.args);
-            if(w.size()==2)declarationSources[canonical(w[1])].push_back(path);
-            if(w.size()==2&&canonical(w[0])=="bfsoldier"&&canonical(w[1])==out.name) {
-                demand(out.source.empty(),"Ambiguous BFSoldier declaration: "+requested);out.source=path;
-            }
-        }
-    }
-    demand(!out.source.empty(),"BFSoldier declaration not found: "+requested);
+    out.rig->sources=soldierObjectSources(assets);
+    const auto& declarationSources=out.rig->sources->declarations;
+    const auto& soldiers=out.rig->sources->soldiers;
+    const auto found=soldiers.find(out.name);
+    demand(found!=soldiers.end(),"BFSoldier declaration not found: "+requested);
+    out.source=found->second.front();
     std::map<std::string,Object> objects;std::map<std::string,Geometry> geometries;
-    std::string activeObject,activeGeometry;std::set<std::string> stack;
-    std::function<void(const std::string&)> visit;
-    visit=[&](const std::string& path) {
-        demand(stack.size()<32&&stack.insert(path).second,"Recursive soldier visual include: "+path);
-        out.scripts.push_back(path);
-        for(const auto& c:commands(assets.text(path)))try {
-            auto key=c.key,args=unquote(c.args);auto w=words(args);
-            if(key=="run"||key=="include") {
-                demand(w.size()==1,"Unresolved soldier visual include arguments");
-                auto child=(std::filesystem::path(path).parent_path()/w[0]).lexically_normal();
-                if(!child.has_extension())child+=".con";visit(canonical(child.generic_string()));continue;
-            }
+    std::string activeObject,activeGeometry;
+    // Run the same scoped CON interpreter as the game. The visual hierarchy
+    // follows the client branch; host-only trigger objects belong to gameplay.
+    std::vector<AiStartupCommand> declarations;
+    AiStartupConsole console([&](const std::string& path)->std::optional<std::string>{
+        auto file=canonical(std::filesystem::path(path).lexically_normal().generic_string());
+        if(assets.contains(file))return assets.text(file);
+        return {};
+    },[&](const AiStartupCommand& command){
+        declarations.push_back(command);
+        return AiStartupCommandResult{AiStartupCommandStatus::Applied,{}};
+    });
+    console.relativePaths=true;console.constant=originalAiStartupConstant;
+    console.readProperty=[&](const auto& key){return assets.levelScriptMode.readProperty(key);};
+    console.retainExternalConstantNames=true;
+    console.projectCommand=[](const std::string& key){
+        return key.rfind("objecttemplate.",0)==0||key.rfind("geometrytemplate.",0)==0;
+    };
+    console.sourceOpened=[&](const std::string& path,const std::string&,bool){
+        out.scripts.push_back(canonical(std::filesystem::path(path).lexically_normal().generic_string()));
+    };
+    auto visit=[&](const std::string& entry){
+        declarations.clear();
+        demand(console.run({entry,{"client"}}),"Missing soldier declaration: "+entry);
+        for(const auto& c:declarations)try {
+            auto path=canonical(std::filesystem::path(c.source.file).lexically_normal().generic_string());
+            auto key=canonical(c.name);
+            const auto& w=c.args;
+            std::string args;
+            for(const auto& token:w){if(!args.empty())args+=' ';args+=token;}
             if(key=="objecttemplate.create") {
                 demand(w.size()==2,"Invalid soldier object declaration");activeObject=canonical(w[1]);
                 demand(!objects.count(activeObject),"Repeated soldier visual object declaration: "+activeObject);
@@ -78,32 +141,18 @@ SoldierVisualDefinition SoldierVisualDefinition::load(Vfs& assets,const std::str
                 else if(key=="geometrytemplate.setskin")g.skin=canonical(args);
                 else if(key=="geometrytemplate.scale")g.scale=originalGeometryTemplateScale(args);
                 else if(key=="geometrytemplate.hasdynamicshadow")g.dynamicShadow=number(args)!=0;
-                else demand(key=="geometrytemplate.setlodrange"||key=="geometrytemplate.setlodpercent","Unsupported soldier geometry property: "+key);
+                else demand(key=="geometrytemplate.setlodrange"||key=="geometrytemplate.setlodpercent"||
+                            key=="geometrytemplate.cullfactor","Unsupported soldier geometry property: "+key);
                 continue;
             }
             if(key.rfind("objecttemplate.",0)==0) {
                 demand(!activeObject.empty(),"Soldier object property without target");auto& o=objects.at(activeObject);auto prop=key.substr(15);
-                if(prop=="createskeleton")o.skeleton=canonical(args);
-                else if(prop=="geometry")o.geometry=canonical(args);
-                else if(prop=="addtemplate") {Child ch;ch.part.name=canonical(args);ch.part.source=path;ch.part.childIndex=o.children.size();o.children.push_back(ch);}
-                else if(prop=="setposition"||prop=="setrotation"||prop=="setisfirstpersonpart"||prop=="setlodvalue"||prop=="setrandomgeometries"||prop=="bindtoskeletonpart") {
-                    demand(!o.children.empty(),"Soldier child property without child");auto& ch=o.children.back();
-                    if(prop=="setposition")ch.position=vector(args);
-                    else if(prop=="setrotation")ch.rotation=vector(args);
-                    else if(prop=="setisfirstpersonpart"){ch.part.firstPerson=integer(args);demand(ch.part.firstPerson>=0&&ch.part.firstPerson<=2,"Unknown first-person part selector");}
-                    else if(prop=="setlodvalue")ch.part.lodValue=number(args);
-                    else if(prop=="setrandomgeometries"){int count=integer(args);demand(count>0&&count<256,"Invalid random geometry count");ch.part.randomVariants=unsigned(count);}
-                    else {demand(w.size()==2,"Invalid skeleton binding");ch.part.boundBone=canonical(w[0]);std::replace(ch.part.boundBone.begin(),ch.part.boundBone.end(),'_',' ');ch.part.boundBoneCount=integer(w[1]);demand(ch.part.boundBoneCount>=0,"Negative skeleton binding count");}
-                }else o.properties[prop]=args; // Retain gameplay properties without evaluating them.
+                applySoldierProperty(o,prop,args,w,path);
                 continue;
             }
-            // The Soldier console configures movement and camera shake. It can
-            // share a file with the soldier model without changing its mesh.
-            if(key.rfind("soldier.",0)==0||key.rfind("sound.",0)==0||
-               key.rfind("soldiersound.",0)==0||key.rfind("game.",0)==0)continue;
-            throw std::runtime_error("Unsupported soldier visual control flow: "+key);
-        }catch(const std::exception& e){throw std::runtime_error(path+":"+std::to_string(c.line)+": "+e.what());}
-        stack.erase(path);
+        }catch(const std::exception& e){
+            throw std::runtime_error(c.source.file+":"+std::to_string(c.source.line)+": "+e.what());
+        }
     };
     auto geometryFile=canonical((std::filesystem::path(out.source).parent_path()/"geometries.con").generic_string());
     // Shared authored EntryPoint/Camera declarations precede the per-soldier
@@ -121,41 +170,41 @@ SoldierVisualDefinition SoldierVisualDefinition::load(Vfs& assets,const std::str
     if(auto material=root.properties.find("material");material!=root.properties.end())out.material=integer(material->second);
     if(auto ai=root.properties.find("aitemplate");ai!=root.properties.end())out.aiTemplate=ai->second;
     if(auto offset=root.properties.find("setnametagoffset");offset!=root.properties.end())out.nameTagOffset=vector(offset->second);
-    // External visual leaves can be shared by several soldier classes.
-    // Accept duplicates only if their type and properties agree. Do not
-    // attribute another object's includes or properties to this leaf.
+    // External equipment may be a Bundle containing further templates.
+    // Follow the authored links for AI, keeping the same CON role and child
+    // order as the body. Never merge two disagreeing declarations.
     std::map<std::string,Object> externalAiObjects;
-    auto externalLeaf=[&](const std::string& name)->const Object*{
+    console.sourceOpened={};
+    auto externalObject=[&](const std::string& name)->const Object*{
         if(auto cached=externalAiObjects.find(name);cached!=externalAiObjects.end())return &cached->second;
         const auto sources=declarationSources.find(name);
         if(sources==declarationSources.end())return nullptr;
-        Object leaf;
         for(const auto& path:sources->second){
+            declarations.clear();
+            if(!console.run({path,{"client"}}))continue;
             Object object;object.source=path;bool active=false;
-            for(const auto& c:commands(assets.text(path))){
-                const auto w=words(c.args);
-                if(c.key=="objecttemplate.create"){
-                    active=w.size()==2&&canonical(w[1])==name;
+            for(const auto& c:declarations){
+                const auto& w=c.args;const auto key=canonical(c.name);
+                if(key=="objecttemplate.create"){
+                    active=object.type.empty()&&w.size()==2&&canonical(w[1])==name;
                     if(active){
-                        if(!object.type.empty())return nullptr;
                         object.type=canonical(w[0]);
                     }
                     continue;
                 }
-                if(c.key=="objecttemplate.active"){active=w.size()==1&&canonical(w[0])==name;continue;}
-                if(!active)continue;
-                if(c.key.rfind("objecttemplate.",0)!=0||w.size()!=1)return nullptr;
-                const auto prop=c.key.substr(15);
-                if(prop!="name"&&prop!="geometry"&&prop!="createskeleton"&&prop!="hasdynamicshadow"&&prop!="aitemplate")return nullptr;
-                object.properties[prop]=unquote(c.args);
-                if(prop=="geometry")object.geometry=canonical(object.properties[prop]);
-                if(prop=="createskeleton")object.skeleton=canonical(object.properties[prop]);
+                if(key=="objecttemplate.active"){active=w.size()==1&&canonical(w[0])==name;continue;}
+                if(!active||key.rfind("objecttemplate.",0)!=0)continue;
+                std::string args;
+                for(const auto& token:w){if(!args.empty())args+=' ';args+=token;}
+                applySoldierProperty(object,key.substr(15),args,w,c.source.file);
             }
-            if(object.type.empty())return nullptr;
-            if(!leaf.type.empty()&&(leaf.type!=object.type||leaf.properties!=object.properties))return nullptr;
-            leaf=std::move(object);
+            if(object.type.empty())continue;
+            // The rendering path and ObjectTemplate registry both use the
+            // first active external definition. A later same-name model may
+            // differ in geometry without invalidating the registered child.
+            return &externalAiObjects.emplace(name,std::move(object)).first->second;
         }
-        return &externalAiObjects.emplace(name,std::move(leaf)).first->second;
+        return nullptr;
     };
     std::set<std::string> aiStack;
     std::function<void(const std::string&,size_t,const std::string&,size_t,unsigned,unsigned)> aiChildren;
@@ -164,7 +213,7 @@ SoldierVisualDefinition SoldierVisualDefinition::load(Vfs& assets,const std::str
         const size_t index=out.aiHierarchy.size();SoldierAiHierarchyNode node;node.templateName=name;node.parentIndex=parent;node.source=source;
         node.childIndex=childIndex;node.variant=variant;node.variantCount=variantCount;
         const auto found=objects.find(name);
-        const Object* object=found==objects.end()?externalLeaf(name):&found->second;
+        const Object* object=found==objects.end()?externalObject(name):&found->second;
         if(object){
             node.resolved=true;node.type=object->type;node.source=object->source;
             if(auto ai=object->properties.find("aitemplate");ai!=object->properties.end())node.aiTemplate=ai->second;
@@ -208,7 +257,7 @@ SoldierVisualDefinition SoldierVisualDefinition::load(Vfs& assets,const std::str
     };
     cameraChildren(out.name,0);
     std::stable_sort(out.cameras.begin(),out.cameras.end(),[](const auto& a,const auto& b){return a.cameraId<b.cameraId;});
-    std::shared_ptr<const SoldierKitGeometryCatalog> levelGeometries;
+    auto& levelGeometries=out.rig->geometryDeclarations;
     for(const auto& ch:root.children) {
         auto p=ch.part;p.relative=placementTransform(ch.position,ch.rotation);
         auto object=objects.find(p.name);
@@ -216,7 +265,7 @@ SoldierVisualDefinition SoldierVisualDefinition::load(Vfs& assets,const std::str
             out.unresolved.push_back("Random geometry selection requires original spawn draw: "+p.name);
             out.parts.push_back(p);continue;
         }
-        if(object==objects.end())if(auto leaf=externalLeaf(p.name);leaf&&leaf->type=="simpleobject")
+        if(object==objects.end())if(auto leaf=externalObject(p.name);leaf&&(leaf->type=="simpleobject"||(leaf->type=="bundle"&&!leaf->geometry.empty())))
             object=objects.emplace(p.name,*leaf).first;
         if(object==objects.end()) {out.unresolved.push_back("Nonvisual/external child declaration: "+p.name);out.parts.push_back(std::move(p));continue;}
         const auto& o=object->second;p.type=o.type;p.skeleton=o.skeleton;
@@ -231,12 +280,13 @@ SoldierVisualDefinition SoldierVisualDefinition::load(Vfs& assets,const std::str
             const auto& model=external->second;
             g=geometries.emplace(o.geometry,Geometry{model.type,model.file,model.skin,model.scale,false}).first;
         }
-        demand(g->second.type=="animatedmesh","Unsupported soldier visual geometry type: "+g->second.type);
+        const bool rigid=g->second.type=="standardmesh"&&(p.type=="simpleobject"||p.type=="bundle")&&p.firstPerson==0;
+        demand(rigid||g->second.type=="animatedmesh","Unsupported soldier visual geometry type: "+g->second.type);
         p.skin=g->second.skin;p.scale=g->second.scale;p.mesh=g->second.file;p.dynamicShadow=g->second.dynamicShadow;
         if(auto shadow=o.properties.find("hasdynamicshadow");shadow!=o.properties.end())p.dynamicShadow=number(shadow->second)!=0;
         if(p.mesh.rfind("standardmesh/",0)!=0)p.mesh="standardmesh/"+p.mesh;
         if(std::filesystem::path(p.mesh).extension()!=".sm")p.mesh+=".sm";
-        demand(!p.skin.empty(),"Animated soldier geometry has no skin");out.parts.push_back(std::move(p));
+        demand(rigid||!p.skin.empty(),"Animated soldier geometry has no skin");out.parts.push_back(std::move(p));
     }
     return out;
 }

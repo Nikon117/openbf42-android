@@ -29,12 +29,14 @@ uniform vec2 uFog;
 uniform vec3 uMaterial;
 out highp vec2 uv;
 out mediump float light,visibility;
+out highp vec3 lightUV;
 mat4 readMatrix(int n){
     ivec2 p=ivec2((n&63)*4,n>>6);
     return mat4(texelFetch(uBones,p,0),texelFetch(uBones,p+ivec2(1,0),0),
                 texelFetch(uBones,p+ivec2(2,0),0),texelFetch(uBones,p+ivec2(3,0),0));
 }
 void main(){
+    lightUV=vec3(0.);
     int base=uBase[gl_InstanceID];
     mat4 root=readMatrix(base);
     vec3 vertex=aPos;
@@ -63,6 +65,8 @@ layout(location=1) in vec3 aNormal;
 layout(location=2) in vec2 aUv;
 layout(location=3) in vec2 aOffset;
 uniform mat4 uModel[48],uView,uProj;
+uniform vec4 uLightRect[48];
+out highp vec3 lightUV;
 uniform vec3 uRight,uUp,uSun;
 uniform vec2 uFog;
 uniform vec3 uMaterial;
@@ -71,7 +75,12 @@ out mediump float light,visibility;
 void main(){
     mat4 model=uModel[gl_InstanceID];
     vec4 point=model*vec4(aPos,1.);
-    point.xyz+=aOffset.x*uRight+aOffset.y*uUp;
+    vec4 rect=uLightRect[gl_InstanceID];
+    if(uMaterial.z<0.)lightUV=vec3(rect.xy+aOffset*rect.zw,rect.w);
+    else{
+        lightUV=vec3(0.);
+        point.xyz+=aOffset.x*uRight+aOffset.y*uUp;
+    }
     vec4 p=uView*point;
     gl_Position=uProj*p;
     gl_Position.z=gl_Position.z*2.-gl_Position.w;
@@ -84,7 +93,8 @@ void main(){
 )";
 const char* actorFS=R"(#version 300 es
 precision highp float;
-uniform sampler2D uDiffuse;
+uniform sampler2D uDiffuse,uObjectLightmaps;
+in highp vec3 lightUV;
 uniform vec3 uFogColor,uMaterial;
 in highp vec2 uv;
 in mediump float light,visibility;
@@ -92,7 +102,9 @@ layout(location=0) out vec4 color;
 void main(){
     vec4 c=texture(uDiffuse,uv);
     if(c.a<=uMaterial.y)discard;
-    color=vec4(mix(uFogColor,c.rgb*light,clamp(visibility,0.,1.)),uMaterial.z>0.?c.a:1.);
+    if(lightUV.z>0.)c.rgb*=texture(uObjectLightmaps,lightUV.xy).rgb*2.;
+    else c.rgb*=light;
+    color=vec4(mix(uFogColor,c.rgb,clamp(visibility,0.,1.)),uMaterial.z>0.?c.a:1.);
 }
 )";
 GLuint batchProgram(const char* vertex){
@@ -123,6 +135,7 @@ void Renderer::openActors(){
         auto uniform=[&](const char* s){return glGetUniformLocation(id,s);};
         glUseProgram(id);
         glUniform1i(uniform("uDiffuse"),0);
+        glUniform1i(uniform("uObjectLightmaps"),3);
         const auto sun=simd_normalize(lighting.sunDirection);
         glUniform3f(uniform("uSun"),sun.x,sun.y,sun.z);
         glUniform3f(uniform("uFogColor"),fog.color.x,fog.color.y,fog.color.z);
@@ -132,6 +145,7 @@ void Renderer::openActors(){
         lightingUniforms(sceneProgram);
         sceneFog=glGetUniformLocation(sceneProgram,"uFog");
         sceneModels=glGetUniformLocation(sceneProgram,"uModel[0]");
+        sceneRects=glGetUniformLocation(sceneProgram,"uLightRect[0]");
         sceneView=glGetUniformLocation(sceneProgram,"uView");
         sceneProj=glGetUniformLocation(sceneProgram,"uProj");
         sceneRight=glGetUniformLocation(sceneProgram,"uRight");
@@ -188,8 +202,8 @@ void Renderer::drawSceneGroups(float aspect,float fov){
             if(added)it->second=upload(part,false);
             auto& b=it->second;
             raster(!b.twoSided,false,false);
-            glUniform3f(sceneMode,b.lit?1.f:0.f,b.cutoff,0.f);
-            if(lastTex!=b.tex){glBindTexture(GL_TEXTURE_2D,b.tex);lastTex=b.tex;}
+            glUniform3f(sceneMode,b.lit?1.f:0.f,b.cutoff,b.uv2?-1.f:0.f);
+            if(lastTex!=b.tex)bindMaterialTexture(b.tex);
             glBindBuffer(GL_ARRAY_BUFFER,b.v);glBindBuffer(GL_ELEMENT_ARRAY_BUFFER,b.i);
             glVertexAttribPointer(0,3,GL_FLOAT,GL_FALSE,40,nullptr);
             glVertexAttribPointer(1,3,GL_FLOAT,GL_FALSE,40,(void*)12);
@@ -198,11 +212,12 @@ void Renderer::drawSceneGroups(float aspect,float fov){
             for(size_t first=0;first<poses.size();first+=48){
                 auto count=GLsizei(std::min<size_t>(48,poses.size()-first));
                 glUniformMatrix4fv(sceneModels,count,GL_FALSE,reinterpret_cast<const float*>(&poses[first]));
+                if(b.uv2)glUniform4fv(sceneRects,count,group.lightRects[first].data());
                 glDrawElementsInstanced(GL_TRIANGLES,b.count,GL_UNSIGNED_SHORT,nullptr,count);
                 ++sceneCalls;sceneInstances+=count;
             }
         }
-        poses.clear();
+        poses.clear();group.lightRects.clear();
     }
     glUseProgram(program);lastV=lastI=0;uniformsValid=false;
 }
@@ -294,7 +309,7 @@ void Renderer::drawActors(float aspect,float fov){
         auto& group=instanceBatches[i];auto& b=group.batch;
         raster(false,b.blend,b.blend);
         glUniform3f(actorMode,b.lit?1.f:0.f,b.cutoff,b.blend?1.f:0.f);
-        if(lastTex!=b.tex){glBindTexture(GL_TEXTURE_2D,b.tex);lastTex=b.tex;}
+        if(lastTex!=b.tex)bindMaterialTexture(b.tex);
         if(!group.vao){
             glGenVertexArrays(1,&group.vao);glBindVertexArray(group.vao);
             glBindBuffer(GL_ARRAY_BUFFER,b.v);glBindBuffer(GL_ELEMENT_ARRAY_BUFFER,b.i);

@@ -20,7 +20,7 @@ template<class Registry>void declarations(Vfs& assets,const std::string& script,
 AiEncounterWorld::AiEncounterWorld(Vfs& assets,const Terrain& t,const Scene& scene,bool practiceMode)
     :terrain(t),practice(practiceMode),pool({[this]{return originalSpawnRandom(seed);},uniform}),
     paths(assets,t.prefix+"/",{t.worldSize,t.worldSize}),navTerrain(originalAiPatchTerrain(t)),
-    fog(WorldFog::load(assets.text(t.prefix+"/init.con"))),cameras(SoldierPoseCameras::load(assets.text("objects/soldiers/common/commonsoldierdata.inc"))),
+    fog(LevelRenderSettings::load(assets,t.prefix).fog),cameras(SoldierPoseCameras::load(assets.text("objects/soldiers/common/commonsoldierdata.inc"))),
     materials(loadContactMaterials(assets,"bf1942/game/materialmanagerdefine.con")),damage(DamageMaterials::load(assets)),
     deployment(SoldierSpawnCatalog::load(assets,t.prefix,VehicleModels{},"singleplayer")),
     kits(SoldierInventoryCatalog::load(assets,{deployment.kits.at({2,1}),deployment.kits.at({1,1})})),

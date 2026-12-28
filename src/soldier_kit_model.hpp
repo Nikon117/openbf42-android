@@ -5,7 +5,7 @@
 namespace bf {
 struct SoldierKitVisualPart {
     std::string name,source,bone,mesh;
-    size_t wornSlot=0;
+    size_t wornSlot=0,childIndex=SIZE_MAX;
     bool visible=true;
     V3 scale={1,1,1};
     Mesh geometry;

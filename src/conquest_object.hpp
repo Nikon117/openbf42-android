@@ -3,6 +3,7 @@
 #include "conquest.hpp"
 #include "vehicle_graph.hpp"
 #include "gameplay_audio.hpp"
+#include "ambient_audio.hpp"
 namespace bf {
 // Retained ControlPoint hierarchy. The pole, animated child and sound owner
 // keep their identities across team changes; only first-child geometry changes.
@@ -14,6 +15,7 @@ class ConquestFlagObject {
     int team_=INT32_MIN;
 public:
     ConquestFlagObject(const VehicleModels&,const ConquestControlPointDefinition&,int team);
+    ConquestFlagObject(const VehicleModels&,const std::string&,const M4& world,int team);
     void selectTeam(int);
     VehicleCollisionGraph& graph(){return *graph_;}
     const VehicleModel& model() const{return model_;}
@@ -23,6 +25,7 @@ struct ConquestFlagSoundBinding {
     size_t point=0,node=0;
     std::string performance;
     M4 pose=matrix_identity_float4x4;
+    std::optional<AreaSoundDefinition> area;
 };
 struct ConquestFlagSoundCatalog {
     std::vector<ConquestFlagSoundBinding> objects;
@@ -37,6 +40,7 @@ public:
     // Once after object initialization (idempotent). Team selection does not
     // recreate inherited SimpleObject sound performances or restart loops.
     void initialize(GameplaySoundScene&);
+    void frame(V3 camera,GameplaySoundScene&);
     void stop(GameplaySoundScene&);
     const ConquestFlagSoundCatalog& definition() const{return catalog;}
 };

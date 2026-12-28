@@ -2,6 +2,7 @@
 #include "vehicle_console_enums.hpp"
 #include "crosshair.hpp"
 #include "binary.hpp"
+#include "meme_records.hpp"
 #include "ui_viewport.hpp"
 #include <sstream>
 namespace bf {
@@ -19,7 +20,12 @@ struct Menu {
         std::vector<Record> out;const auto wanted=id(type);
         for(size_t p=payload;p+8<=b.size();++p) {
             Reader r{b,p};const auto size=r.u32();const auto name=r.u16(),kind=r.u16();
-            if(kind==wanted&&name<strings.size()&&size>=8&&size<=b.size()-p)out.push_back({p,size,name,kind});
+            // A class index can also occur inside image or numeric data.
+            // Every Node begins with an embedded next record (possibly null).
+            if(kind!=wanted||name>=strings.size()||size<16||size>b.size()-p)continue;
+            const auto childSize=r.u32();const auto childName=r.u16(),childType=r.u16();
+            if(childSize>=8&&childSize<=size-8&&childName<strings.size()&&childType<strings.size())
+                out.push_back({p,size,name,kind});
         }return out;
     }
     float data(size_t& p,const char* name=nullptr) const {
@@ -70,8 +76,10 @@ CrosshairProfile CrosshairProfile::fromAssets(const Bytes& bytes,const std::stri
     Menu m(bytes);CrosshairProfile out;
     const auto nodes=m.records("dice::meme::BfCrosshairNode");demand(nodes.size()==1,"Expected one original crosshair node");const auto n=nodes.front();
     const auto transforms=m.records("dice::meme::TransformNode");demand(!transforms.empty(),"Original menu viewport missing");
-    auto root=m.rectangle(m.afterNext(transforms.front()));out.menuWidth=root[2];out.menuHeight=root[3];
-    demand(root[0]==0&&root[1]==0&&out.menuWidth>0&&out.menuHeight>0,"Unsupported original menu viewport");
+    // Transform nodes can be siblings linked by "next". In particular an
+    // oversized background or border is not the coordinate system of the HUD.
+    // Use the same logical canvas as the other InGame nodes.
+    out.menuWidth=800;out.menuHeight=600;
     size_t nearest=bytes.size();
     for(const auto& t:transforms)if(t.at<n.at&&t.at+t.size>=n.at+n.size) {
         const size_t rect=m.afterNext(t);
@@ -86,10 +94,11 @@ CrosshairProfile CrosshairProfile::fromAssets(const Bytes& bytes,const std::stri
     for(unsigned i=0;i<2;++i){const auto c=m.record(p);demand(c.type==m.id("dice::meme::BfColorData")&&c.size==24,"Unsupported crosshair color record");p+=c.size;}
     demand(p==n.at+n.size,"Unexpected crosshair node payload");
     const auto effect=m.record(p);demand(effect.type==m.id("dice::meme::VariableColorEffect"),"Crosshair color effect missing");p+=8;
+    std::array<float,3> divisors{};
     static const char* names[]={"CrossHair/CrossHairRed","CrossHair/CrossHairGreen","CrossHair/CrossHairBlue"};
     for(unsigned i=0;i<3;++i) {
         const auto division=m.record(p);demand(division.type==m.id("dice::meme::DivData")&&division.size==32,"Unsupported crosshair color division");p+=8;
-        (void)m.data(p,names[i]);const float divisor=m.data(p);demand(divisor>0&&(i==0||divisor==out.colorDivisor),"Inconsistent crosshair color divisor");out.colorDivisor=divisor;
+        (void)m.data(p,names[i]);divisors[i]=m.data(p);
     }
     out.rgba[3]=m.data(p,"CrossHair/CrossHairAlpha");demand(p==effect.at+effect.size,"Unexpected crosshair color payload");
     // VariablePictureNode 0x345084 uses the inherited rectangle directly;
@@ -119,9 +128,13 @@ CrosshairProfile CrosshairProfile::fromAssets(const Bytes& bytes,const std::stri
                std::equal(bytes.begin()+color.at+8,bytes.begin()+color.at+color.size,bytes.begin()+effect.at+8))iconEffect=true;
         }
     }
-    demand(iconEffect,"Mounted crosshair color effect differs from rifle");
+    // A picture without the rifle's VariableColorEffect uses its own colors.
+    out.tintMountedIcon=iconEffect;
     const auto rgb=numbers(generalOptions,"game.setcrosshaircolor",3);
-    for(unsigned i=0;i<3;++i)out.rgba[i]=float(int(std::clamp(rgb[i],0.f,255.f)))/out.colorDivisor;
+    for(unsigned i=0;i<3;++i){
+        out.colorValues[i]=float(int(std::clamp(rgb[i],0.f,255.f)));
+        out.rgba[i]=menuQuotient(out.colorValues[i],divisors[i]);
+    }
     // 0xf1824..0xf1858: settled move, turn, fire, misc and AI terms are zero.
     // Both menu getters read +0x190 (0xeb68c and 0xeb694).
     const auto minimum=rifle.empty()?0.f:numbers(rifle,"objecttemplate.setmindev",1)[0];
@@ -169,7 +182,7 @@ std::optional<CrosshairIconDraw> CrosshairProfile::paintMounted(const MountedCro
     const CrosshairState& s,int cameraMode) const {
     // BfMenu::updateHud 0x41dee8..0x41df18 and menu/ingame's nested CullNodes.
     if((cameraMode!=0&&cameraMode!=3)||!s.shown||s.periscope||s.scopeIndex!=0||definition.type!=CrosshairType::Icon)return {};
-    return CrosshairIconDraw{iconRectangle,rgba,{0,0,1,1},definition.icon};
+    return CrosshairIconDraw{iconRectangle,tintMountedIcon?rgba:std::array<float,4>{1,1,1,1},{0,0,1,1},definition.icon};
 }
 std::vector<CrosshairQuad> CrosshairProfile::paintMountedQuads(const MountedCrosshairDefinition& definition,
     CrosshairState state,float weaponDeviation,float width,float height,int cameraMode) const {

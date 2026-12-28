@@ -193,7 +193,7 @@ bool GameplaySoundBank::bindRecording(Vfs& v,SoundLayer& layer) {
     layer.sample=sample->second;return true;
 }
 GameplaySoundPerformance GameplaySoundBank::instantiate(Vfs& v,const GameplaySoundPerformance& source) {
-    GameplaySoundPerformance loaded;
+    GameplaySoundPerformance loaded;loaded.localized=source.localized;
     for(const auto& authored:source.patches){
         auto patch=authored;
         auto missing=[&](GameplaySoundLayer& layer){
@@ -250,7 +250,7 @@ void GameplaySoundBank::parse(Vfs& v,const std::string& path,const std::string& 
             if(key=="#include"){
                 if(selected){
                     const auto requested=originalSoundScriptPath(file,arg);
-                    const auto resolved=sharedSoundScript(v,requested);
+                    const auto resolved=includedSoundScript(v,requested);
                     // Never create a new cycle by inferring a shared path.
                     parse(resolved!=requested&&active.count(resolved)?requested:resolved);
                 }
@@ -271,89 +271,107 @@ void GameplaySoundBank::parse(Vfs& v,const std::string& path,const std::string& 
                     patch->repeatedByInclude=true;
                 out.patches.emplace_back();patch=&out.patches.back();layer=nullptr;effect.reset();continue;
             }
-            if(!patch)throw std::runtime_error(file+":"+std::to_string(lineNumber)+": "+key+" before original patch");
+            if(!patch){
+                issues.push_back(file+":"+std::to_string(lineNumber)+": "+key+" before original patch");
+                continue;
+            }
             if(*command==SoundCommand::Load) {
                 // SoundPatchTemplate::load creates fresh per-recording data.
                 // An effect without its recognized EndEffect was never added.
                 effect.reset();
                 patch->layers.emplace_back();layer=&patch->layers.back();
+                out.localized|=arg.find("@Language")!=std::string::npos;
                 layer->sound.path=originalArchivePath(paths.expand(arg));layer->sound.minDistance=1;
                 continue;
             }
-            if(!layer)throw std::runtime_error(file+":"+std::to_string(lineNumber)+": "+key+" before original recording");
+            if(!layer){
+                issues.push_back(file+":"+std::to_string(lineNumber)+": "+key+" before original recording");
+                continue;
+            }
             auto value=canonical(arg);
             auto ignoreEffect=[&](const std::string& reason){
                 issues.push_back(file+":"+std::to_string(lineNumber)+": skipped sound modulation "+reason);
                 invalidEffect=true;
             };
-            if(*command==SoundCommand::BeginEffect){effect.emplace();invalidEffect=false;}
-            else if(*command==SoundCommand::EndEffect){
-                demand(effect.has_value(),"Unmatched sound effect");
-                if(invalidEffect){effect.reset();invalidEffect=false;continue;}
-                // Envelope/Ramp constructors zero parameters; Ramp additionally
-                // sets mode=0 and exponent=1. setParameter ignores excess slots.
-                std::vector<float> parameters(effect->linear?2:6,0.f);if(!effect->linear)parameters[5]=1;
-                std::copy_n(effect->parameters.begin(),std::min(parameters.size(),effect->parameters.size()),parameters.begin());
-                effect->parameters=std::move(parameters);layer->sound.effects.push_back(std::move(*effect));effect.reset();
-            }
-            else if(*command==SoundCommand::ControlDestination||*command==SoundCommand::ControlSource||*command==SoundCommand::Envelope||*command==SoundCommand::Param) {
-                demand(effect.has_value(),"Sound effect property without BeginEffect");
-                if(invalidEffect)continue;
-                if(*command==SoundCommand::ControlDestination){
-                    if(value!="pitch"&&value!="volume")ignoreEffect("destination "+value);
-                    else effect->pitch=value=="pitch";
+            // A rejected recording modifier cannot change the indices used
+            // by FireArms or discard other recordings in this performance.
+            try{
+                if(*command==SoundCommand::BeginEffect){effect.emplace();invalidEffect=false;}
+                else if(*command==SoundCommand::EndEffect){
+                    demand(effect.has_value(),"Unmatched sound effect");
+                    if(invalidEffect){effect.reset();invalidEffect=false;continue;}
+                    // Envelope/Ramp constructors zero parameters; Ramp additionally
+                    // sets mode=0 and exponent=1. setParameter ignores excess slots.
+                    std::vector<float> parameters(effect->linear?2:6,0.f);if(!effect->linear)parameters[5]=1;
+                    std::copy_n(effect->parameters.begin(),std::min(parameters.size(),effect->parameters.size()),parameters.begin());
+                    effect->parameters=std::move(parameters);layer->sound.effects.push_back(std::move(*effect));effect.reset();
                 }
-                else if(*command==SoundCommand::ControlSource) {
-                    if(value=="default")effect->source=SoundEnvelope::Source::Engine;
-                    else if(value=="speed")effect->source=SoundEnvelope::Source::Speed;
-                    else if(value=="distance")effect->source=SoundEnvelope::Source::Distance;
-                    else if(value=="time")effect->source=SoundEnvelope::Source::Time;
-                    else if(value=="timerelease")effect->source=SoundEnvelope::Source::Release;
-                    else if(value=="acceleration")effect->source=SoundEnvelope::Source::Acceleration;
-                    else if(value=="extern") {
-                        std::string mapping;in>>mapping;mapping=canonical(mapping);
-                        const auto mapped=mapping.size()>6&&mapping.rfind("#map<",0)==0&&mapping.back()=='>'
-                            ?externalMap.find(mapping.substr(5,mapping.size()-6)):externalMap.end();
-                        if(mapped==externalMap.end()||mapped->second>=2)ignoreEffect("mapping "+mapping);
-                        else effect->source=mapped->second==0?SoundEnvelope::Source::Engine:SoundEnvelope::Source::External1;
+                else if(*command==SoundCommand::ControlDestination||*command==SoundCommand::ControlSource||*command==SoundCommand::Envelope||*command==SoundCommand::Param) {
+                    demand(effect.has_value(),"Sound effect property without BeginEffect");
+                    if(invalidEffect)continue;
+                    if(*command==SoundCommand::ControlDestination){
+                        if(value!="pitch"&&value!="volume")ignoreEffect("destination "+value);
+                        else effect->pitch=value=="pitch";
                     }
-                    else ignoreEffect("source "+value);
-                }else if(*command==SoundCommand::Envelope){
-                    if(value!="linear"&&value!="ramp")ignoreEffect("envelope "+value);
-                    else effect->linear=value=="linear";
+                    else if(*command==SoundCommand::ControlSource) {
+                        if(value=="default")effect->source=SoundEnvelope::Source::Engine;
+                        else if(value=="speed")effect->source=SoundEnvelope::Source::Speed;
+                        else if(value=="distance")effect->source=SoundEnvelope::Source::Distance;
+                        else if(value=="time")effect->source=SoundEnvelope::Source::Time;
+                        else if(value=="timerelease")effect->source=SoundEnvelope::Source::Release;
+                        else if(value=="acceleration")effect->source=SoundEnvelope::Source::Acceleration;
+                        else if(value=="extern") {
+                            std::string mapping;in>>mapping;mapping=canonical(mapping);
+                            const auto mapped=mapping.size()>6&&mapping.rfind("#map<",0)==0&&mapping.back()=='>'
+                                ?externalMap.find(mapping.substr(5,mapping.size()-6)):externalMap.end();
+                            if(mapped==externalMap.end()||mapped->second>=2)ignoreEffect("mapping "+mapping);
+                            else effect->source=mapped->second==0?SoundEnvelope::Source::Engine:SoundEnvelope::Source::External1;
+                        }
+                        else ignoreEffect("source "+value);
+                    }else if(*command==SoundCommand::Envelope){
+                        if(value!="linear"&&value!="ramp")ignoreEffect("envelope "+value);
+                        else effect->linear=value=="linear";
+                    }
+                    else if(*command==SoundCommand::Param)effect->parameters.push_back(scalar(arg));
+                }else if(*command==SoundCommand::RandomPlay){auto count=scalar(arg);demand(count==0||count==1,"Unsupported original random-play count");layer->randomPlay=unsigned(count);}
+                else if(*command==SoundCommand::RandomStartPitch) {
+                    std::string tail;std::getline(in,tail);auto args=arg+tail;std::replace(args.begin(),args.end(),'/',' ');std::istringstream values(args);
+                    std::string low,high;values>>low>>high;
+                    // Original command initializes both token strings empty, then uses atof.
+                    layer->randomPitchLow=low.empty()?0:scalar(low);layer->randomPitchHigh=high.empty()?0:scalar(high);
+                }else if(*command==SoundCommand::Loop)layer->sound.loop=true;
+                // SoundPatchTemplate::stereo 0x3d3124 clears the is3D byte.
+                // Authored distance envelopes still use the positioned controls.
+                else if(*command==SoundCommand::Stereo)layer->sound.spatial=false;
+                else if(*command==SoundCommand::DopplerOff)layer->sound.doppler=false;
+                else if(*command==SoundCommand::MinDistance)layer->sound.minDistance=scalar(arg);
+                else if(*command==SoundCommand::Volume)layer->sound.volume=scalar(arg);
+                else if(*command==SoundCommand::Pan){
+                    demand(!arg.empty(),"Missing sound balance");
+                    layer->sound.pan=std::clamp(scalar(arg),0.f,1.f);
                 }
-                else if(*command==SoundCommand::Param)effect->parameters.push_back(scalar(arg));
-            }else if(*command==SoundCommand::RandomPlay){auto count=scalar(arg);demand(count==0||count==1,"Unsupported original random-play count");layer->randomPlay=unsigned(count);}
-            else if(*command==SoundCommand::RandomStartPitch) {
-                std::string tail;std::getline(in,tail);auto args=arg+tail;std::replace(args.begin(),args.end(),'/',' ');std::istringstream values(args);
-                std::string low,high;values>>low>>high;
-                // Original command initializes both token strings empty, then uses atof.
-                layer->randomPitchLow=low.empty()?0:scalar(low);layer->randomPitchHigh=high.empty()?0:scalar(high);
-            }else if(*command==SoundCommand::Loop)layer->sound.loop=true;
-            // SoundPatchTemplate::stereo 0x3d3124 clears the is3D byte.
-            // Authored distance envelopes still use the positioned controls.
-            else if(*command==SoundCommand::Stereo)layer->sound.spatial=false;
-            else if(*command==SoundCommand::DopplerOff)layer->sound.doppler=false;
-            else if(*command==SoundCommand::MinDistance)layer->sound.minDistance=scalar(arg);
-            else if(*command==SoundCommand::Volume)layer->sound.volume=scalar(arg);
-            else if(*command==SoundCommand::AddGroup){demand(value=="volume"&&bool(in>>std::quoted(layer->sound.volumeGroup)),"Unsupported sound volume group");}
-            else if(*command==SoundCommand::Priority)layer->sound.priority=int(scalar(arg));
-            else if(*command==SoundCommand::Stop){
-                // SoundScriptCommand::commandStop 0x3d41f4: Immediate=0,
-                // FinishSample=2. The explicit Immediate token selects the
-                // existing default immediate-stop path (e.g. AA rotation SSC).
-                demand(value=="finishsample"||value=="immediate","Unsupported authored stop mode");
-                layer->finishSample=value=="finishsample";
+                else if(*command==SoundCommand::AddGroup){demand(value=="volume"&&bool(in>>std::quoted(layer->sound.volumeGroup)),"Unsupported sound volume group");}
+                else if(*command==SoundCommand::Priority)layer->sound.priority=int(scalar(arg));
+                else if(*command==SoundCommand::Stop){
+                    // Stop policies belong to the current recording, not to
+                    // the performance or its independent release recordings.
+                    demand(value=="finishsample"||value=="immediate"||value=="immediatereset","Unsupported authored stop mode");
+                    layer->finishSample=value=="finishsample";
+                    layer->sound.resetOnStop=value=="immediatereset";
+                }
+                else if(*command==SoundCommand::RelativePosition) {
+                    std::string tail;std::getline(in,tail);auto args=arg+tail;std::replace(args.begin(),args.end(),'/',' ');std::istringstream values(args);
+                    float x=0,y=0,z=0;values>>x>>y>>z;layer->relativePosition={x,y,z};
+                }
+                else if(*command==SoundCommand::Trigger){demand(value=="volume"||value=="release","Unsupported sound trigger");layer->volumeTrigger=value=="volume";layer->sound.release=value=="release";}
+                // These names are present in the original 23-command registry
+                // (0x3d36b0). They must not be reported as rejected retail syntax.
+                else if(*command==SoundCommand::Stream||*command==SoundCommand::ParamController)
+                    issues.push_back(file+":"+std::to_string(lineNumber)+": unsupported original sound command "+key);
+            }catch(const std::runtime_error& error){
+                if(effect)invalidEffect=true;
+                issues.push_back(file+":"+std::to_string(lineNumber)+": "+key+": "+error.what());
             }
-            else if(*command==SoundCommand::RelativePosition) {
-                std::string tail;std::getline(in,tail);auto args=arg+tail;std::replace(args.begin(),args.end(),'/',' ');std::istringstream values(args);
-                float x=0,y=0,z=0;values>>x>>y>>z;layer->relativePosition={x,y,z};
-            }
-            else if(*command==SoundCommand::Trigger){demand(value=="volume"||value=="release","Unsupported sound trigger");layer->volumeTrigger=value=="volume";layer->sound.release=value=="release";}
-            // These names are present in the original 23-command registry
-            // (0x3d36b0). They must not be reported as rejected retail syntax.
-            else if(*command==SoundCommand::Stream||*command==SoundCommand::Pan||*command==SoundCommand::ParamController)
-                throw std::runtime_error(file+":"+std::to_string(lineNumber)+": unsupported original sound command "+key);
         }
         active.erase(file);
     };
@@ -403,14 +421,24 @@ void GameplaySoundScene::erasePerformance(const std::string& key,uint64_t owner)
 }
 void GameplaySoundScene::event(const GameplaySoundEvent& e) {
     auto key=canonical(e.performance);auto found=bank.performances.find(key);demand(found!=bank.performances.end(),"Gameplay sound not loaded");
-    // Release every linked loop on this same source. Some SSC files put
-    // the loop in the first group, without providing a group at index 5.
-    if(e.stop&&e.playback==GameplaySoundEvent::Playback::WhileHeld){
+    if(e.stop){
+        const bool trigger=e.playback==GameplaySoundEvent::Playback::WhileHeld;
         forOwner(e.owner,[&](Patch& p){
-            if(p.performance!=key||p.playback!=e.playback||!p.looping||p.controls.release>=0)return;
-            p.controls.release=0;p.looping=false;
-            p.loopsOnly=std::find(e.patches.begin(),e.patches.end(),p.index)==e.patches.end();
+            if(p.performance!=key)return;
+            const bool selected=e.patches.empty()||std::find(e.patches.begin(),e.patches.end(),p.index)!=e.patches.end();
+            if(trigger){
+                // FireArms releases patch 5. Also stop a loop in a linked
+                // patch, but do not release its unrelated one-shot layers.
+                if(p.playback!=e.playback||p.controls.release>=0||(!selected&&!p.looping))return;
+                p.stop=selected?Patch::Stop::Trigger:Patch::Stop::Linked;
+            }else{
+                if(!selected)return;
+                p.stop=e.playback==GameplaySoundEvent::Playback::Detached?Patch::Stop::Retire:Patch::Stop::Owner;
+            }
+            if(p.controls.release<0)p.controls.release=0;
+            p.looping=false;
         });
+        return;
     }
     std::vector<unsigned> selected=e.patches;
     if(selected.empty())for(unsigned n=0;n<found->second.patches.size();++n)selected.push_back(n);
@@ -420,25 +448,30 @@ void GameplaySoundScene::event(const GameplaySoundEvent& e) {
         if(definition.layers.empty())continue;
         auto it=patches.end();
         for(size_t i=firstPatch(e.owner);i!=SIZE_MAX;i=patches[i].nextForOwner){
-            if(patches[i].index==n&&patches[i].performance==key){it=patches.begin()+i;break;}
+            if(!patches[i].previousShot&&patches[i].index==n&&patches[i].performance==key){it=patches.begin()+i;break;}
         }
-        if(e.stop){
-            if(it!=patches.end()){
-                if(it->controls.release<0)it->controls.release=0;
-                it->looping=false;it->loopsOnly=false;
+        // A retrigger allocates another playback instance for a recording
+        // already being heard. Keep its original cursor and random pitch.
+        // Coalesce events that arrived before the mixer played any samples.
+        if(it!=patches.end()&&e.playback==GameplaySoundEvent::Playback::WhileHeld&&
+           it->playback==e.playback&&!it->looping){
+            for(auto index:it->selected){
+                auto& voice=it->voices[index];
+                const auto& sound=definition.layers[index].sound;
+                if(voice.active&&voice.cursor>0&&!sound.loop&&!sound.release)it->previousShot=true;
+                else voice.active=false;
             }
-            continue;
+            if(it->previousShot)it=patches.end();
         }
         const bool existed=it!=patches.end();
         if(!existed){patches.push_back({e.owner,key,n,e.position,e.controls,e.pose,true,false,e.attachToListener,{},{},{},{0,0,0}});it=patches.end()-1;indexPatch(patches.size()-1);it->voices.resize(definition.layers.size());}
         auto& p=*it;p.position=e.position;p.pose=e.pose;p.attachToListener=e.attachToListener;if(p.enabled&&p.controls.release<0&&(p.looping||(existed&&e.continuous)))continue;
         p.controls=e.controls;p.controls.time=0;p.controls.release=-1;p.enabled=true;
-        p.playback=e.playback;p.loopsOnly=false;
+        p.playback=e.playback;p.stop=Patch::Stop::Owner;
         p.attackPending=e.playback==GameplaySoundEvent::Playback::WhileHeld;
         attacksPending|=p.attackPending;
         p.looping=std::any_of(definition.layers.begin(),definition.layers.end(),[&](const auto& l){return p.repeats(l.sound);});
-        // Mix visits all voices. An explicit retrigger must retire the
-        // previous random choice, including its cursor and release state.
+        // Clear choices on the new instance, including silent layers.
         p.selected.clear();for(auto& voice:p.voices)voice={};
         if(definition.randomPlay&&!definition.layers.empty()){auto draw=random();demand(draw<=32767,"Invalid sound random draw");p.selected.push_back(draw%definition.layers.size());}
         else for(unsigned i=0;i<definition.layers.size();++i)p.selected.push_back(i);
@@ -506,6 +539,7 @@ void GameplaySoundScene::update(float dt,M4 listener,const BoundSoundLookup& sou
     // these voices so a retrigger never introduces a missing audio block.
     dt=regular?clock:0;if(regular)clock=0;attacksPending=false;
     auto inverse=originalRigidInverse(listener);
+    bool newShot=false;
     for(auto& p:patches) {
         if(!p.enabled||(!regular&&!p.attackPending))continue;
         p.attackPending=false;p.controls.time+=dt;if(p.controls.release>=0)p.controls.release+=dt;
@@ -525,17 +559,31 @@ void GameplaySoundScene::update(float dt,M4 listener,const BoundSoundLookup& sou
         auto& definition=bank.performances.at(p.performance).patches.at(p.index);bool any=false;
         for(auto index:p.selected) {
             auto& voice=p.voices[index];auto& l=definition.layers[index];auto& sound=l.sound;
-            if(!sound.sample||(p.detached()&&sound.release))continue;
+            if(!sound.sample||(p.detached()&&sound.release)||(p.previousShot&&!voice.active))continue;
             auto position=p.pose?originalTransformPoint(*p.pose,l.relativePosition):p.position;auto layerDelta=position-listener.columns[3].xyz;
             auto controls=p.controls;controls.distance=float(std::sqrt(double(std::fma(layerDelta.z,layerDelta.z,std::fma(layerDelta.x,layerDelta.x,layerDelta.y*layerDelta.y)))));
             const bool loop=p.repeats(sound);
-            if(p.loopsOnly&&!sound.loop&&!sound.release)controls.release=-1;
+            // Debris can vanish while a mixed explosion and fire patch is
+            // still audible. Release the sustained layers, keeping the clock
+            // and sample cursor of finite layers at the final world position.
+            const bool tail=p.finiteTail(sound);
+            const bool detached=p.detached()||tail;
+            if(tail||(p.stop==Patch::Stop::Linked&&!sound.loop&&!sound.release))controls.release=-1;
+            // SoundPatch::stop (Win32 0x802580) starts the release clock,
+            // but only stops looping buffers. A finite shot can still have
+            // an authored release envelope, so leave its clock intact.
+            const bool stopBuffer=p.stop==Patch::Stop::Owner||sound.loop;
+            if(stopBuffer&&sound.resetOnStop&&controls.release>=0&&!sound.release){
+                // A real stop rewinds the sample. A temporary distance fade
+                // must not restart an actively held weapon.
+                voice={};voice.finished=true;continue;
+            }
             float volume=volumes.layer(sound,controls);
             if(sound.release&&controls.release<0)volume=0;
-            if(controls.release>=0&&!sound.release&&!std::any_of(sound.effects.begin(),sound.effects.end(),[](const auto& x){return !x.pitch&&x.source==SoundEnvelope::Source::Release;}))volume=0;
+            if(stopBuffer&&controls.release>=0&&!sound.release&&!std::any_of(sound.effects.begin(),sound.effects.end(),[](const auto& x){return !x.pitch&&x.source==SoundEnvelope::Source::Release;}))volume=0;
             // A one-shot can start at a later authored time even without
             // Trigger Volume. Keep it only up to that explicit opening edge.
-            const bool pendingTime=volume==0&&(!loop||p.detached())&&!voice.started&&!voice.finished&&
+            const bool pendingTime=volume==0&&(!loop||detached)&&!voice.started&&!voice.finished&&
                 controls.release<0&&std::any_of(sound.effects.begin(),sound.effects.end(),[&](const SoundEnvelope& x){
                     return !x.pitch&&x.source==SoundEnvelope::Source::Time&&!x.linear&&x.parameters.size()>=4&&
                         x.parameters[2]==0&&x.parameters[3]>0&&controls.time<x.parameters[1];
@@ -560,7 +608,7 @@ void GameplaySoundScene::update(float dt,M4 listener,const BoundSoundLookup& sou
             // single shot is playing. Keep the silent counterpart at the same
             // elapsed time until release or the natural end of its own sample.
             const bool distanceLayer=p.playback==GameplaySoundEvent::Playback::WhileHeld&&
-                controls.release<0&&!sound.release&&!l.volumeTrigger&&volume==0&&
+                (controls.release<0||!stopBuffer)&&!sound.release&&!l.volumeTrigger&&volume==0&&
                 std::any_of(sound.effects.begin(),sound.effects.end(),[](const auto& x){
                     return !x.pitch&&x.source==SoundEnvelope::Source::Distance;
                 });
@@ -574,11 +622,15 @@ void GameplaySoundScene::update(float dt,M4 listener,const BoundSoundLookup& sou
                 }
                 voice.pitchClock+=dt;if(voice.pitchClock>1.f/15){voice.pitch=sound.pitch(controls)+voice.randomPitch;voice.pitchClock=0;}
                 auto spatial=(sound.spatial&&!p.attachToListener)?listenerSoundSpatial(position,layerDelta,inverse,sound.minDistance):std::array<float,3>{1,1,1};
+                sound.balance(spatial);
+                const bool wasSilent=voice.left==0&&voice.right==0;
                 voice.left=volume>0?retailMacSoundGain(volume*volumes.global,spatial[2],spatial[0]):0;
                 voice.right=volume>0?retailMacSoundGain(volume*volumes.global,spatial[2],spatial[1]):0;
+                if(wasSilent&&(voice.left>0||voice.right>0)&&!sound.loop&&!sound.release&&
+                   p.playback==GameplaySoundEvent::Playback::WhileHeld)newShot=true;
             }else if(volume<=0){
                 if(l.finishSample&&voice.active)voice.finishAfterSample=true;
-                else if(loop&&voice.active&&controls.release<0&&!p.detached()){
+                else if(loop&&voice.active&&controls.release<0&&!detached){
                     // The same source may move through a zero-volume region
                     // repeatedly. Retain its phase and its sampled pitch.
                     voice.left=voice.right=0;
@@ -591,9 +643,42 @@ void GameplaySoundScene::update(float dt,M4 listener,const BoundSoundLookup& sou
                    (controls.release>=0&&(!sound.release||voice.started||!l.volumeTrigger)))
                     voice.finished=true;
             }
-            any|=voice.active||(!p.detached()&&((loop&&controls.release<0)||(!voice.finished&&(l.volumeTrigger||sound.release))));
+            any|=voice.active||(!detached&&((loop&&controls.release<0)||(!voice.finished&&(l.volumeTrigger||sound.release))));
         }
         if(!any)p.enabled=false;
+    }
+    if(newShot){
+        // Win32 0x8009c0/0x800aa0: non-looping shots share up to eight
+        // instances of each recording, across emitters. Reclaim an older
+        // batch first, then the most distant sound in that batch. Allocate
+        // on the control thread only, never in the audio callback.
+        struct Channel {Voice* voice;float age,distance;};
+        struct Pool {std::array<Channel,8> channels;unsigned used=0;};
+        std::unordered_map<const SoundSample*,Pool> pools[2];
+        auto older=[](const Channel& a,const Channel& b){
+            return a.age!=b.age?a.age>b.age:a.distance>b.distance;
+        };
+        for(auto& p:patches){
+            if(!p.enabled||p.playback!=GameplaySoundEvent::Playback::WhileHeld)continue;
+            const auto& layers=bank.performances.at(p.performance).patches[p.index].layers;
+            for(auto i:p.selected){
+                auto& voice=p.voices[i];
+                // A muted distance layer tracks its cursor without taking
+                // a channel away from an audible shot.
+                if(!voice.active||(voice.left==0&&voice.right==0))continue;
+                const auto& sound=layers[i].sound;
+                if(sound.loop||sound.release)continue;
+                auto& pool=pools[sound.spatial][sound.sample.get()];
+                Channel slot{&voice,voice.cursor>0?p.controls.time:-1.f,p.attachToListener?0.f:p.controls.distance};
+                if(pool.used<pool.channels.size()){
+                    pool.channels[pool.used++]=slot;
+                    continue;
+                }
+                auto oldest=std::min_element(pool.channels.begin(),pool.channels.end(),older);
+                if(!older(slot,*oldest))std::swap(slot,*oldest);
+                slot.voice->active=false;slot.voice->finished=true;
+            }
+        }
     }
     // Engine SoundPatch retains its previous velocity between plays. Its owner releases it on destruction.
     const auto end=std::remove_if(patches.begin(),patches.end(),[](const Patch& p){return !p.enabled&&!p.engineVelocity;});
@@ -664,7 +749,10 @@ template<class Callback> void effectCommands(std::vector<std::string>& issues,co
 }
 VehicleEffectSounds VehicleEffectSounds::load(Vfs& v,const VehicleModels& models,GameplaySoundBank& bank,const std::vector<uint32_t>& additionalAttackMaterials,const std::vector<std::string>& additionalEffects) {
     VehicleEffectSounds out;std::map<std::string,SoundEffectObject> objects;
-    for(const auto& file:v.names()) {
+    if(models.effectBindings&&!models.effectBindings->definitions.empty()){
+        for(const auto& [id,def]:models.effectBindings->definitions)
+            objects.emplace(id,SoundEffectObject{def.type,def.soundScripts,def.children,{}});
+    }else for(const auto& file:v.names()) {
         if(file.rfind("objects/",0)!=0||file.size()<12||file.substr(file.size()-12)!="/effects.con")continue;
         std::string selected;
         effectCommands(out.issues,file,v.text(file),[&](const std::string& key,const std::string& args){
@@ -672,7 +760,7 @@ VehicleEffectSounds VehicleEffectSounds::load(Vfs& v,const VehicleModels& models
             else if(key=="objecttemplate.active")selected=canonical(args);
             else if(!selected.empty()) {
                 auto& object=objects[selected];
-                if(key=="objecttemplate.loadsoundscript")object.scripts.push_back(originalSoundScriptPath(file,args));
+                if(key=="objecttemplate.loadsoundscript")object.scripts.push_back(objectSoundScriptPath(v,file,args));
                 else if(key.rfind("objecttemplate.",0)==0)object.childEdits.apply(key.substr(15),args,object.children);
             }
         });
@@ -716,15 +804,21 @@ VehicleEffectSounds VehicleEffectSounds::load(Vfs& v,const VehicleModels& models
         if(!out.effects.count(name))out.effects[name]=gather(name,matrix_identity_float4x4,0);return out.effects.at(name);
     };
     ensureEffect("e_barbwire");for(const auto& name:additionalEffects)if(!name.empty())ensureEffect(canonical(name));
+    // Independently moving wreckage starts its own attached cues on spawn.
+    for(const auto& [id,model]:models.emittedObjects)for(const auto& node:model.nodes)
+        if(node.type=="effectbundle"||node.type=="emitter")ensureEffect(node.name);
     std::set<std::string> visitedEffects;
     if(models.effectBindings)for(const auto& model:models.vehicles)for(const auto& node:model.nodes){
         const auto owner=canonical(node.name);
         if(!visitedEffects.insert(owner).second)continue;
+        const auto& attached=models.effectBindings->attached;
+        if(auto it=attached.find(owner);it!=attached.end())
+            for(const auto& child:it->second)ensureEffect(child.name);
         const auto& bindings=models.effectBindings->damage;
         if(auto it=bindings.find(owner);it!=bindings.end())for(const auto& entry:it->second){
             const auto relative=placementTransform(entry.position,V3{});
             auto& sounds=out.armor[owner][entry.threshold];
-            if(entry.name=="none")continue;
+            if(entry.name=="none"||models.effectBindings->actionTemplates.count(entry.name))continue;
             for(auto effect:ensureEffect(entry.name)){
                 effect.relative=originalMatrixMultiply(effect.relative,relative);
                 sounds.push_back(effect);

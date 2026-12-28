@@ -57,7 +57,7 @@ struct GameplaySoundPatch {
     bool randomPlay=false;
     bool repeatedByInclude=false; // No authored Load between parent and child newPatch.
 };
-struct GameplaySoundPerformance {std::vector<GameplaySoundPatch> patches;};
+struct GameplaySoundPerformance {std::vector<GameplaySoundPatch> patches;bool localized=false;};
 // SoundScriptCommand::execute returns after a failed original command lookup.
 // Such retained diagnostics do not invalidate an otherwise loaded performance.
 bool originalSoundCommandDiagnostic(const std::string&);
@@ -124,6 +124,7 @@ struct GameplaySoundEvent {
     // when the recording was also authored for continuous playback.
     // An impact has no persistent emitter to send a later stop. Preserve
     // timed loops with their own end, and otherwise finish the recording.
+    // A Detached stop retires an owner while finite layers finish in place.
     enum class Playback {Authored,WhileHeld,Once,Detached} playback=Playback::Authored;
 };
 struct BoundSoundSource {M4 pose;std::optional<V3> velocity;};
@@ -137,17 +138,23 @@ class GameplaySoundScene {
         std::vector<Voice> voices;std::vector<unsigned> selected;
         std::optional<V3> engineVelocity;V3 previousVelocity={0,0,0};
         GameplaySoundEvent::Playback playback=GameplaySoundEvent::Playback::Authored;
-        bool loopsOnly=false;
+        // A trigger release belongs to the firearm, an owner stop also
+        // cancels finite recordings when the emitter is torn down.
+        enum class Stop {Owner,Trigger,Linked,Retire} stop=Stop::Owner;
+        bool previousShot=false;
         bool attackPending=false;
         size_t nextForOwner=SIZE_MAX;
         bool detached()const{
             return playback==GameplaySoundEvent::Playback::Detached||playback==GameplaySoundEvent::Playback::Once;
         }
+        bool finiteTail(const SoundLayer& s)const{
+            return stop==Stop::Retire&&!s.release&&(!s.loop||s.fadesOut(SoundEnvelope::Source::Time));
+        }
         bool repeats(const SoundLayer& s)const{
             if(!s.loop||playback==GameplaySoundEvent::Playback::Once)return false;
             if(playback==GameplaySoundEvent::Playback::Detached)return s.fadesOut(SoundEnvelope::Source::Time);
             // Linked firing groups may finish the current sample on release.
-            return controls.release<0||s.repeatsAfterStop();
+            return controls.release<0||finiteTail(s)||s.repeatsAfterStop();
         }
     };
     GameplaySoundBank bank;

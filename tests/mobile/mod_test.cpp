@@ -3,6 +3,8 @@
 #include "game_ui.hpp"
 #include "camera.hpp"
 #include "soldier_kit_world.hpp"
+#include "vehicle_projectile_world.hpp"
+#include "emitted_object_world.hpp"
 #define OPENBF42_AV_TEST
 #include "audio.hpp"
 #include "seat_entry.hpp"
@@ -19,6 +21,9 @@
 #include "vehicle_weapon_audio.hpp"
 #include "passive_vehicle_forces.hpp"
 #include "console_reused_float.hpp"
+#include "object_rotational149.hpp"
+#include "object_engine149.hpp"
+#include "object_template_registry.hpp"
 #include <dlfcn.h>
 #include <cstdio>
 #include <unwind.h>
@@ -239,7 +244,38 @@ int main(int argc,char** argv){
             n.properties["setmaxspeed"]="0/0/30000";
             n.properties["setacceleration"]="0/0/30000";
             demand(CarEngineSettings::fromTemplate(n).torque==2,"Lost parsed torque");
-            std::cout<<"CONTROL_VALUES_OK accepted=7 rejected=7 torque=2"<<std::endl;
+            std::map<std::string,float> slots;
+            std::vector<std::string> warnings;
+            auto project=[&](std::string field,std::string arg){
+                return projectOriginalEngineScalar149(field,{{"engine.con",4},"ObjectTemplate."+field,{arg}},
+                                                        slots,n.properties,warnings);
+            };
+            int fieldIndex=0;
+            for(const auto* name:{"torque","differential","nopropellereffectatspeed","gearup","geardown",
+                                  "gearchangetime","heatincrement","coolingfactor"}){
+                const auto field=std::string("set")+name;
+                const float expected=float(++fieldIndex);
+                demand(project(field,".")&&n.scalar(field)==0,"Initial engine argument leaked across fields");
+                demand(project(name,std::to_string(fieldIndex))&&project(field,".")&&n.scalar(field)==expected,
+                       "Engine argument failed to retain its own alias value");
+            }
+            demand(warnings.size()==16&&!project("setwinglift","."),"Unexpected engine argument coverage");
+            ObjectTemplateRegistry registry;
+            auto first=registry.createTemplate("Engine","first",{"test",1});
+            auto set=[&](const char* name,const char* text){
+                demand(registry.dispatch({{"test",2},name,{text}}).status==AiStartupCommandStatus::Applied,
+                       "Engine registry rejected retained scalar");
+            };
+            set("ObjectTemplate.setTorque",".");
+            demand(first->engine->torque==0,"Engine argument leaked between loads");
+            set("ObjectTemplate.torque",".01");
+            set("ObjectTemplate.setDifferential","8.4");
+            auto next=registry.createTemplate("Engine","next",{"test",3});
+            set("ObjectTemplate.setTorque",".");
+            set("ObjectTemplate.setDifferential","01");
+            demand(next->engine->torque==.01f&&next->engine->differential==1&&first->engine->differential==8.4f,
+                   "Engine setters overwrote neighboring arguments or an earlier engine");
+            std::cout<<"CONTROL_VALUES_OK accepted=7 rejected=7 torque=2 retained_fields="<<fieldIndex<<std::endl;
             return 0;
         }
         if(map=="soundstate"){checkSoundState();return 0;}
@@ -254,10 +290,16 @@ int main(int argc,char** argv){
         stamp("menu");
         std::cout<<"Active "<<f.mod.mod().id<<" games="<<f.games.size()<<std::endl;
         if(map=="media"){
+            const auto video=modMedia(f.mod,"Movies/Background.bik",MediaUse::MenuMovie);
+            for(const char* ref:{"Movies/Background","movies/background.BIK","Background.bik","background"})
+                demand(video==modMedia(f.mod,ref,MediaUse::MenuMovie),"Menu movie extension changed mod precedence");
+            auto intro=modIntro(f.mod);
+            demand(intro.empty()||canonical(intro.extension().string())==".bik","Still selected for a full-screen intro");
+            std::cout<<"INTRO "<<intro<<"\n";
             for(const auto& root:f.mod.searchRoots())std::cout<<"ROOT "<<root<<std::endl;
             for(const auto& path:{f.mod.mod().music[0],f.mod.mod().music[1],std::string("Movies/Background.bik")}){
                 auto resolved=f.mod.resolveFile(path);
-                std::cout<<"MEDIA "<<path<<" lookup="<<resolved<<" active="<<modMedia(f.mod,path,path=="Movies/Background.bik")<<std::endl;
+                std::cout<<"MEDIA "<<path<<" lookup="<<resolved<<" active="<<modMedia(f.mod,path,path=="Movies/Background.bik"?MediaUse::MenuMovie:MediaUse::Music)<<std::endl;
             }
             return 0;
         }
@@ -286,9 +328,24 @@ int main(int argc,char** argv){
         bool single=mode=="axis"||mode=="allied";
         f.team=(mode=="axis"||(!single&&std::getenv("OB42_QA_AXIS")))?1:2;
         if(mode=="coop")f.host.numbers["Host/Create/GameType"]=4;
+        if(mode=="ctf")f.host.numbers["Host/Create/GameType"]=1;
         f.go(single?Page::InstantBattle:Page::CreateGame);f.refresh();
         for(auto& l:f.levels)std::cout<<"AVAILABLE "<<l.archive.stem().string()<<" "<<l.available[1]<<"/"<<l.available[2]<<"\n";
-        if(map=="list")return 0;
+        if(map=="list"){
+            if(single){
+                std::map<std::u32string,std::vector<std::string>> labels;
+                for(const auto& level:f.catalog)labels[f.lex.at(level.directory)].push_back(level.directory);
+                for(const auto& [label,dirs]:labels)if(dirs.size()>1){
+                    std::cout<<"MENU_SAME_LABEL";
+                    for(const auto& id:dirs)std::cout<<" "<<id;
+                    std::cout<<std::endl;
+                }
+                for(const auto& level:f.catalog)if((level.available[1]||level.available[2])&&
+                        std::none_of(f.levels.begin(),f.levels.end(),[&](auto& l){return f.lex.at(l.directory)==f.lex.at(level.directory);}))
+                    std::cout<<"MENU_MISSING "<<level.directory<<std::endl;
+            }
+            return 0;
+        }
         auto it=std::find_if(f.levels.begin(),f.levels.end(),[&](auto& l){return canonical(l.archive.stem().string())==map;});
         demand(it!=f.levels.end(),"Map unavailable");
         f.selected=f.focus=it-f.levels.begin();
@@ -296,6 +353,8 @@ int main(int argc,char** argv){
         f.action(single?"Skirmish/StartSkirmish":"Host/Lan/HostLanGame");
         f.refresh();
         auto match=*f.settings;
+        const bool flagAudit=std::getenv("OB42_FLAG_AUDIT")&&match.captureTheFlag;
+        if(flagAudit)match.startDelay=0;
         if(auto value=std::getenv("OB42_BOTS");value&&match.versusAI){
             const auto n=std::stoul(value);
             demand(n>=1&&n<=256,"Invalid test bot count");
@@ -483,9 +542,25 @@ int main(int argc,char** argv){
         }
         for(const auto& [name,item]:g->inventory.items)if(!g->items.count(name))std::cout<<"MISSING_VISUAL "<<name<<std::endl;
         if(argc>6&&std::string(argv[6])=="roster"){
+            const auto& roster=g->vehicles.roster;
+            const auto& spawns=g->world->spawnCatalog();
+            demand(roster&&g->conquest.roster,"Missing level roster");
+            for(const auto& [slot,name]:g->conquest.roster->kits){
+                const auto found=roster->kits.find(slot);
+                if(found==roster->kits.end()){
+                    std::cout<<"UNRESOLVED_KIT "<<slot.first<<" "<<slot.second<<" "<<name<<std::endl;
+                    demand(!g->inventory.kits.count(canonical(name)),"Existing kit was removed from spawn roster");
+                }else demand(found->second==name,"Authored kit was rebound");
+            }
+            demand(spawns.kits==roster->kits&&spawns.soldierTemplates==roster->skins,"Spawn and game-mode rosters differ");
+            for(const auto& [team,name]:roster->skins){
+                demand(g->kits.soldiers.count(team),"Spawn team missing from kit HUD");
+                std::cout<<"SKIN "<<team<<" "<<name<<std::endl;
+            }
             unsigned count=0,bad=0;
             for(const auto& [team,slots]:g->kits.teams)for(const auto& [slot,k]:slots){
                 ++count;const auto id=canonical(k.objectTemplate);auto pos=g->inventory.kits.find(id);
+                demand(canonical(spawns.kits.at({team,slot}))==id,"Spawn kit and menu kit differ");
                 if(pos==g->inventory.kits.end()){++bad;std::cout<<"NO_KIT "<<id<<std::endl;continue;}
                 auto& kit=pos->second;
                 std::cout<<"KIT "<<team<<" "<<slot<<" "<<id<<" "<<kit.type;
@@ -497,7 +572,28 @@ int main(int argc,char** argv){
                     std::cout<<"CHECK_SCOUT "<<id<<std::endl;
             }
             for(const auto& warning:g->inventory.issues)std::cout<<"INVENTORY "<<warning<<std::endl;
+            demand(count==spawns.kits.size(),"Spawn kit missing from menu");
             demand(!bad,"Invalid roster entry");
+            // Selecting a team with fewer kits must leave a valid original slot.
+            for(const auto& [slot,name]:spawns.kits){
+                const int other=3-slot.first;
+                if(!g->kits.teams.count(other)||g->kits.hasKit(other,slot.second))continue;
+                GameUI ui(*g,f.lex,f.nickname);
+                ui.spawn.visible=true;
+                auto press=[&](int team,int kit){
+                    SpawnMenuButton b;b.action=kit<0?"ChangeTeam":"Kit/OnKitSelect";
+                    b.rectangle={0,0,10,10};b.selectedTeam=team;b.selectedKit=kit;
+                    ui.frame.buttons={b};ui.click({5,5});
+                };
+                if(g->world->playerState().team!=slot.first)press(slot.first,-1);
+                press(-1,slot.second);
+                demand(g->kit==slot.second,"Valid extra roster slot was not selectable");
+                press(other,-1);
+                demand(g->world->playerState().team==other&&g->kits.hasKit(other,g->kit)&&
+                       ui.kit.selectedKit==g->kit&&ui.spawn.selectedKit==g->kit,"Stale kit after changing teams");
+                std::cout<<"KIT_TEAM_CHANGE "<<slot.second<<" -> "<<g->kit<<std::endl;
+                break;
+            }
             std::cout<<"PASS "<<game<<" roster="<<count<<" missing="<<bad<<std::endl;return 0;
         }
         phase="ui";GameUI ui(*g,f.lex,f.nickname);
@@ -508,7 +604,91 @@ int main(int argc,char** argv){
                     for(auto& part:g->vehicles.meshes.at(n.mesh).parts)part.twoSided=true;
         }
 #endif
+        std::vector<bool> restoreMotion;
+        if(std::getenv("OB42_SCENE_UNBAKED")){
+            // Force the reference draw path at construction, then restore
+            // the original visibility tests before the first frame.
+            for(auto& instance:g->scene.instances){
+                restoreMotion.push_back(instance.moving);instance.moving=true;
+            }
+        }
         phase="renderer";Renderer render(*g,[](int){});
+        for(size_t i=0;i<restoreMotion.size();++i)g->scene.instances[i].moving=restoreMotion[i];
+        if(const auto* filter=std::getenv("OB42_SCENE_AUDIT")){
+            const auto controls=parsePlacements("Object.create asset\nObject.isVisible 0\nObject.create asset\n"
+                                                 "Object.create asset\nObject.setIsVisible 0\nObject.isVisible 1\n");
+            demand(controls.size()==3&&!controls[0].visible&&controls[1].visible&&controls[2].visible,
+                   "Visibility leaked to another placement of the same template");
+            const auto& scene=g->scene;
+            std::cout<<"SCENE_PHYSICS colliders="<<scene.colliders.size()<<" depots="<<scene.supplies.size()<<std::endl;
+            if(std::getenv("OB42_OBJECT_COUNTS")){
+                std::map<std::string,size_t> instances,visible,models,sources;
+                for(const auto& item:scene.objects){
+                    ++instances[item.name];
+                    if(item.type=="emitter"&&g->particles&&g->particles->hasSource((uint64_t(0xf2)<<56)|item.objectId))++sources[item.name];
+                }
+                for(const auto& item:scene.instances)if(item.visible)++visible[item.object];
+                for(size_t i=0;i<g->world->modelCount();++i)++models[g->world->modelDefinition(i).name];
+                for(const auto& [key,count]:instances)
+                    std::cout<<"PLACED "<<key<<" "<<count<<" "<<visible[key]<<" "<<sources[key]<<'\n';
+                for(const auto& [key,count]:models)std::cout<<"MODELS "<<key<<" "<<count<<'\n';
+                for(const auto& warning:g->particleData.issues)std::cout<<"VISUAL_NOTE "<<warning<<'\n';
+                if(g->weather.count()){
+                    auto weather=g->weather;
+                    std::set<std::string> textures;
+                    size_t minimum=weather.count(),maximum=0;
+                    for(int frame=0;frame<120;++frame){
+                        const auto pose=placementTransform(V3{100.f+frame,50.f,frame<60?200.f:1300.f},V3{float(frame*3),0,0});
+                        weather.update(1.f/30,pose);
+                        std::vector<ParticleSprite> projected;
+                        weather.append(projected,pose,1.1f,.7f,720);
+                        for(auto& s:projected){
+                            textures.insert(s.texture);
+                            demand(g->particleData.textures.count(s.texture)&&simd::all(simd::isfinite(s.center))&&
+                                   simd::all(simd::isfinite(s.color))&&s.viewDepth>0,"Invalid weather billboard");
+                        }
+                        minimum=std::min(minimum,projected.size());maximum=std::max(maximum,projected.size());
+                    }
+                    std::cout<<"WEATHER "<<weather.count()<<" textures="<<textures.size()<<" visible="<<minimum<<"/"<<maximum<<std::endl;
+                    demand(minimum&&maximum<=weather.count(),"Weather dropped out under camera movement");
+                }
+                if(const auto* name=std::getenv("OB42_CHECK_SCENERY")){
+                    auto it=std::find_if(scene.objects.begin(),scene.objects.end(),[&](const auto& item){return item.name==name;});
+                    demand(it!=scene.objects.end(),"Missing authored scenery source");
+                    auto sample=[&](float range){
+                        ParticleScene probe(g->particleData,13);
+                        probe.startScenery(scene);
+                        auto view=it->world;view.columns[3].x+=range;
+                        probe.setView(view);
+                        for(int i=0;i<70;++i)probe.update(1.f/30,-14.73f);
+                        return probe.activeParticles();
+                    };
+                    const auto near=sample(0),far=sample(65536);
+                    std::cout<<"SCENERY_LOD "<<name<<" near="<<near<<" far="<<far<<std::endl;
+                    demand(near>far,"Distance gate did not distinguish scenery");
+                }
+            }
+            if(*filter)for(const auto& item:scene.instances)if(item.mesh.find(filter)!=std::string::npos){
+                const auto depots=std::count_if(scene.supplies.begin(),scene.supplies.end(),[&](const auto& supply){
+                    return supply.rootId==item.rootId;
+                });
+                std::cout<<"SCENE_INSTANCE "<<item.object<<" visible="<<item.visible<<" collides="<<item.collisionEnabled
+                         <<" depots="<<depots<<std::endl;
+            }
+            for(const auto& [why,total]:g->scene.skipped)std::cout<<"SCENE_SKIP "<<total<<" "<<why<<std::endl;
+            for(const auto& [id,mesh]:g->scene.meshes){
+                if(!*filter||id.find(filter)==std::string::npos)continue;
+                std::cout<<"SCENE_MESH "<<id<<" parts="<<mesh.parts.size()<<std::endl;
+                for(const auto& part:mesh.parts)std::cout<<"SCENE_PART "<<part.material<<" "<<part.texture
+                    <<" idx="<<part.indices.size()<<" blend="<<part.transparent<<" fade="<<part.textureFade<<std::endl;
+            }
+        }
+        const auto& env=g->levelRender;
+        std::cout<<"LEVEL_RENDER view="<<env.fog.viewDistance<<" fog="<<env.fog.enabled<<" range="<<env.fog.start<<"/"<<env.fog.end
+                 <<" water="<<g->terrain.waterLevel<<" layer="<<WaterAppearance::load(env.waterScript).layer1
+                 <<" objects="<<g->scene.objects.size()<<" instances="<<g->scene.instances.size()
+                 <<" lightmaps="<<std::count_if(g->scene.instances.begin(),g->scene.instances.end(),[](auto& i){return !i.lightmap.empty();})
+                 <<" hidden="<<std::count_if(g->scene.instances.begin(),g->scene.instances.end(),[](auto& i){return !i.visible;})<<std::endl;
         phase="deploy";stamp("ready");Controls keys;
         if(it->vehiclePark&&std::getenv("OB42_PARK_TRACE")){
             auto& world=*g->world;
@@ -542,6 +722,99 @@ int main(int argc,char** argv){
         ui.spawn.close();
         phase="play";
         #include "vehicle_park_test.inc"
+        if(const auto* check=std::getenv("OB42_DAMAGE_ACTION")){
+            auto& w=*g->world;
+            auto tick=[&]{keys={};g->frame(1./30,keys);ui.update(1.f/30);g->finish(1.f/30);};
+            for(int n=0;n<800&&(w.serverGameStatus()!=1||!w.playerState().alive);++n)tick();
+            demand(w.playerState().alive,"Action needs an active player");
+            std::set<std::string> types;size_t id=w.modelCount();
+            for(size_t i=0;i<w.modelCount();++i){
+                types.insert(w.modelDefinition(i).name);
+                if(w.modelDefinition(i).name==canonical(check)&&!w.modelRemoved(i)&&!w.modelDestroyed(i))id=i;
+            }
+            if(id==w.modelCount()){
+                for(const auto& name:types)std::cout<<"TYPE "<<name<<std::endl;
+                demand(false,"Damage source absent");
+            }
+            const auto center=w.modelWorld(id,0).columns[3].xyz;
+            const auto* expected=std::getenv("OB42_EXPECT_SPAWN");
+            const auto* range=std::getenv("OB42_SUPPLY_RANGE");
+            auto audio=std::make_shared<Audio>(*g);audio->open(false);
+            if(range){
+                M4 pose=g->soldier->state().object.worldTransform();
+                pose.columns[3].xyz=center+V3{std::stof(range),.5f,0};
+                g->soldier->relocateLiving(pose);
+                g->soldier->damage(25);
+            }
+            auto* hull=w.dynamics(id).armorFor(0);demand(hull&&hull->hitpoints>0,"No active armor");
+            const auto before=w.modelCount();
+            const auto hp=g->soldier->obstacleArmor()->hitpoints;
+            std::set<size_t> spawned;int supplied=0,removed=0,attached=0;
+            const auto* expectedFx=std::getenv("OB42_EXPECT_ATTACHMENT");
+            const auto* debris=std::getenv("OB42_DEBRIS");
+            size_t peakDebris=0,retained=0;float travel=0;std::optional<V3> initial;
+            std::set<std::string> sounds;
+            if(auto forceWater=std::getenv("OB42_DAMAGE_WATER"))hull->collisionWithWater=std::stoi(forceWater)!=0;
+            if(auto material=std::getenv("OB42_DAMAGE_MATERIAL"))hull->lastHitMaterial=std::stoi(material);
+            std::cout<<"DAMAGE_STAGE "<<check<<" water="<<hull->collisionWithWater<<" mat="<<hull->lastHitMaterial
+                     <<" level="<<g->terrain.waterLevelAt(center)<<" y="<<center.y<<" blast="<<hull->parameters.explosionDamage<<std::endl;
+            w.damageVehicle(w.dynamics(id),0,hull->hitpoints+1,center,{});
+            for(int i=0;i<(debris?380:300);++i){
+                tick();audio->update(1.f/30);
+                if(debris){
+                    retained=0;
+                    for(const auto& item:g->particles->meshes())if(item.mesh.find(debris)!=std::string::npos){
+                        const V3 pos=item.world.columns[3].xyz;
+                        demand(simd::all(simd::isfinite(pos)),"Invalid debris location");
+                        if(!retained++){
+                            if(!initial)initial=pos;
+                            travel=std::max(travel,simd::length(pos-*initial));
+                        }
+                    }
+                    peakDebris=std::max(peakDebris,retained);
+                }
+                float block[3200]{};audio->checkBlock(block,1600,48000);
+                for(auto& v:audio->checkVoices())if(sounds.insert(v.performance).second)
+                    std::cout<<"HEARD "<<i<<" "<<v.performance<<std::endl;
+                for(size_t j=before;j<w.modelCount();++j)if(expected&&w.modelDefinition(j).name==canonical(expected)&&spawned.insert(j).second){
+                    V3 p=w.modelWorld(j,0).columns[3].xyz-center;
+                    std::cout<<"CREATED "<<i<<" "<<j<<" offset="<<p.x<<"/"<<p.y<<"/"<<p.z<<std::endl;
+                }
+                for(const auto& [key,fx]:g->attachedEffects)if(spawned.count(fx.model)&&fx.running){
+                    if(expectedFx&&fx.source.effect!=canonical(expectedFx))continue;
+                    demand(!w.modelRemoved(fx.model)&&!w.modelDestroyed(fx.model),"Attachment retained a dead object");
+                    if(g->particles&&g->particles->hasSource(key))++attached;
+                }
+                if(w.supplyHud().heal)++supplied;
+                if(w.modelRemoved(id)&&!removed)removed=i+1;
+            }
+            const auto after=g->soldier->obstacleArmor()->hitpoints;
+            std::cout<<"ACTION "<<check<<" spawns="<<spawned.size()<<" healing="<<supplied
+                     <<" hp="<<hp<<"/"<<after<<" removed="<<removed<<std::endl;
+            if(debris){
+                std::cout<<"DEBRIS "<<debris<<" peak="<<peakDebris<<" retained="<<retained<<" travel="<<travel<<std::endl;
+                demand(peakDebris&&travel>.1f,"Missing or immobile mesh");
+                if(std::getenv("OB42_PERSIST_DEBRIS"))demand(retained==peakDebris,"Intact object used the death timer");
+                g->particles->reset();
+                demand(!g->particles->activeObjects(),"Object leaked across scene reset");
+            }
+            if(expected){
+                const size_t count=std::getenv("OB42_NO_SPAWN")?0:1;
+                demand(spawned.size()==count,"Unexpected spawn count for one destruction");
+                for(auto index:spawned){
+                    auto pose=w.modelWorld(index,0);
+                    demand(simd::all(simd::isfinite(pose.columns[3].xyz)),"Spawned object has an invalid pose");
+                    std::cout<<"SPAWNED "<<expected<<" y="<<pose.columns[3].y<<" removed="<<w.modelRemoved(index)
+                        <<" destroyed="<<w.modelDestroyed(index)<<std::endl;
+                }
+            }
+            if(expectedFx){
+                std::cout<<"ATTACHED "<<expectedFx<<" frames="<<attached<<std::endl;
+                demand(attached>0,"Missing attached effect");
+            }
+            if(range)demand(std::getenv("OB42_EXPECT_HEAL")?after>hp&&supplied>0:after<=hp&&supplied==0,"Incorrect supply range");
+            std::cout<<"PASS action "<<check<<std::endl;return 0;
+        }
         if(const auto* check=std::getenv("OB42_DAMAGE_DEPOT")){
             auto& w=*g->world;
             std::cout<<"DEPOT_STATUS initial="<<w.serverGameStatus()<<std::endl;
@@ -575,12 +848,20 @@ int main(int argc,char** argv){
             demand(checked>0,"No requested active repair fixture");
         }
         #include "vehicle_sink_test.inc"
+        auto saveFrame=[&](const std::string& id){
+        demand(glGetError()==GL_NO_ERROR,"HUD GL error");
+        int bytes=display.w*display.h*4;std::vector<uint8_t> pixels(bytes);
+        glReadPixels(0,0,display.w,display.h,GL_RGBA,GL_UNSIGNED_BYTE,pixels.data());
+        for(int i=0;i<bytes;i+=4)std::swap(pixels[i],pixels[i+2]);
+        uint32_t header[]={uint32_t(54+bytes),0,54,40,unsigned(display.w),unsigned(display.h),0x200001,0,unsigned(bytes),0,0,0,0};
+        std::ofstream(std::string(argv[1])+"/"+id+".bmp",std::ios::binary).write("BM",2).write((char*)header,sizeof(header)).write((char*)pixels.data(),bytes);
+        };
         #include "field_test.inc"
         if(argc>6&&std::string(argv[6]).rfind("pickup=",0)==0){
             auto& w=*g->world;
             auto target=canonical(std::string(argv[6]).substr(7));
-            auto tick=[&](int pressed=0){
-                keys={};keys.pressed=pressed;
+            auto tick=[&](int pressed=0,int held=0){
+                keys={};keys.pressed=pressed;keys.held=held;
                 phase="kit/input";g->frame(1./30,keys);
                 phase="kit/HUD";ui.update(1.f/30);ui.feed.advance(1.f/30);
                 phase="kit/finish";g->finish(1.f/30);
@@ -603,6 +884,10 @@ int main(int argc,char** argv){
                 g->soldier->relocateLiving(pose);
                 g->soldier->inheritVehicleExitVelocity({0,0,0});
             };
+            std::shared_ptr<Audio> wearAudio;
+            if(std::getenv("OB42_CHECK_WEARABLE")){
+                wearAudio=std::make_shared<Audio>(*g);wearAudio->open(false);
+            }
             bool tryRemote=std::getenv("OB42_TEST_REMOTE");
             std::cout<<"START_KIT "<<initial<<" models="<<w.modelCount()<<" templates="<<g->inventory.kits.size()<<std::endl;
             for(const auto& issue:g->inventory.issues)if(issue.find("Kit")!=std::string::npos||issue.find("kit")!=std::string::npos)
@@ -652,6 +937,36 @@ int main(int argc,char** argv){
                 for(int n=0;n<70;++n){
                     tick(!tryRemote&&!std::getenv("OB42_DEPLOY")&&n==52?Controls::Next:0);
                     if(n==2||n==32||n==69)paintKit();
+                }
+                if(wearAudio&&inv->hasActiveParts()){
+                    auto& part=inv->activeParts().front();
+                    std::cout<<"WEAR "<<part.definition->geometry<<" bone="<<part.definition->bone
+                        <<" trigger="<<part.definition->active->trigger<<" states="<<g->wearableEffects.size()<<std::endl;
+                    float wait=part.state.burstRemaining;
+                    for(int n=0;n<1800&&part.state.burstRemaining>0;++n)tick();
+                    std::cout<<"COOLDOWN "<<wait<<"/"<<part.state.burstRemaining<<std::endl;
+                    unsigned active=0,idle=0,heard=0;float gain=0,peak=0;
+                    const auto origin=g->soldier->state().object.worldPosition();
+                    for(int step=0;step<96;++step){
+                        tick(step==10?Controls::Jump:0);
+                        if(step==8||step==18||step==60)paintKit();
+                        wearAudio->update(1.f/30);float block[3200]{};wearAudio->checkBlock(block,1600,48000);
+                        for(const auto& v:wearAudio->checkVoices())if(std::find(part.definition->soundScripts.begin(),part.definition->soundScripts.end(),v.performance)!=part.definition->soundScripts.end()){
+                            ++heard;
+                            for(float x:block)peak=std::max(peak,std::abs(x));
+                        }
+                        gain=std::max(gain,g->soldier->state().object.worldPosition().y-origin.y);
+                        for(const auto& [key,fx]:g->wearableEffects)if(key.first==0)for(auto& src:fx.sources){
+                            auto it=g->active.find({false,src.owner});
+                            if(it==g->active.end()||!g->particles->hasSource(it->second.id))continue;
+                            if(fx.active)++active;else ++idle;
+                        }
+                    }
+                    std::cout<<"JET "<<name<<" boost="<<active<<" idle="<<idle<<" sound="<<heard<<" peak="<<peak<<" climb="<<gain<<std::endl;
+                    demand(active&&idle&&heard&&peak>0,"Missing wearable effects");
+                    place(staging);
+                }else if(wearAudio){
+                    for(const auto& [key,fx]:g->wearableEffects)demand(key.first!=0,"Stale effect after a kit change");
                 }
                 if(tryRemote&&target==name){
                     auto* menu=w.soldierWeaponSelection();
@@ -709,6 +1024,40 @@ int main(int argc,char** argv){
                 acquire(dropped(claimed),name);
                 demand(w.localPlayerOwner().hand.kitOwner==claimed,"Reacquired Kit lost instance");
                 (void)dropped(prior);
+                if(const auto* selected=std::getenv("OB42_PICKUP_FIRE")){
+                    auto audio=std::make_shared<Audio>(*g);audio->open(false);
+                    std::istringstream slots(selected);
+                    for(int slot=0;slots>>slot;){
+                        auto* inv=w.localPlayerOwner().hand.inventory.get();
+                        demand(inv&&inv->items().count(slot),"Missing slot on reacquired kit");
+                        auto& gun=inv->items().at(slot)->firearms();
+                        // The earlier Next input leaves the HUD browsing. Commit the
+                        // requested slot through the same controls a player uses.
+                        auto* menu=w.soldierWeaponSelection();
+                        demand(menu&&slot>0&&slot<=menu->count,"Missing pickup weapon icon");
+                        for(int n=0;n<100&&menu->visible&&menu->directSelection;++n)tick();
+                        for(int n=0;n<=menu->count&&(!menu->visible||menu->selected!=slot);++n)tick(Controls::Next);
+                        demand(menu->visible&&!menu->directSelection&&menu->selected==slot,"Slot was not highlighted");
+                        tick(Controls::Fire);
+                        for(int n=0;n<60;++n)tick();
+                        demand(!menu->visible&&inv->selectedIndex()==slot,"Could not confirm pickup weapon");
+                        const auto serial=gun.fireSerial();
+                        const auto item=inv->itemName();
+                        std::set<std::string> clips;
+                        float peak=0;
+                        for(int n=0;n<100;++n){
+                            tick(0,n%26<5?Controls::Fire:0);
+                            demand(w.playerState().alive&&w.soldierInventory()==inv,"Changed inventory during pickup weapon test");
+                            audio->update(1.f/30);float block[3200]{};audio->checkBlock(block,1600,48000);
+                            for(auto& v:audio->checkVoices())if(clips.insert(v.performance).second)
+                                std::cout<<"PICK_CLIP "<<slot<<" "<<v.performance<<" "<<v.recording<<std::endl;
+                            for(float x:block)peak=std::max(peak,std::abs(x));
+                            if(n<10||n%10==0)paintKit();
+                        }
+                        std::cout<<"PICK_GUN "<<slot<<" "<<item<<" fired="<<(gun.fireSerial()-serial)<<" peak="<<peak<<std::endl;
+                        demand(gun.fireSerial()>serial,"No shot after reacquiring equipment");
+                    }
+                }
                 if(std::getenv("OB42_DEPLOY")){
                     auto& who=w.localPlayerOwner();
                     auto* carried=who.hand.inventory.get();
@@ -903,7 +1252,214 @@ int main(int argc,char** argv){
         };
         std::set<std::pair<int,std::string>> vehicles;
         HostedBehaviorTrace behaviorTrace(argv[1]);
+        const char* traceVehicles=std::getenv("OB42_TRACE_VEHICLES");
+        if(traceVehicles)for(const auto& node:g->scene.objects)if(node.type=="objectspawner"){
+            auto p=node.world.columns[3].xyz;
+            std::cout<<"SCENERY_SPAWN "<<node.name<<" "<<p.x<<" "<<p.y<<" "<<p.z<<std::endl;
+        }
+        // Audit template-driven presentation with the mounted match catalog.
+        // No map, weapon or vehicle names are required by this probe.
+        const bool motionAudit=std::getenv("OB42_MOTION_AUDIT");
+        std::set<std::pair<std::string,std::string>> clips;
+        auto sampleMotion=[&](const auto& nodes,size_t n,const auto& meshes){
+            const auto& part=nodes[n];
+            if(part.animatedSkin.empty()||part.mesh.empty())return;
+            const auto* p=ScriptedBundlePlayer::binding(nodes,n);if(!p)return;
+            if(!clips.emplace(part.animatedSkin,p->at("setanimationstate")).second)return;
+            ScriptedBundlePlayer player(g->assets,g->animations.definitions,meshes.at(part.mesh),part.animatedSkin,*p,1);
+            const auto initial=player.sample(0);
+            float delta=0;
+            for(unsigned tick:{2u,8u,17u,41u}){
+                const auto& mesh=player.sample(tick);
+                demand(mesh.parts.size()==initial.parts.size(),"Animation changed mesh topology");
+                for(size_t j=0;j<mesh.parts.size();++j){
+                    const auto& a=initial.parts[j].vertices;
+                    const auto& b=mesh.parts[j].vertices;
+                    demand(a.size()==b.size(),"Animation changed vertex count");
+                    for(size_t k=0;k<a.size();++k){
+                        const float d=simd_length(a[k].position-b[k].position);
+                        demand(std::isfinite(d),"Nonfinite animated vertex");delta=std::max(delta,d);
+                    }
+                }
+            }
+            const auto& rewind=player.sample(0);
+            for(size_t j=0;j<initial.parts.size();++j){
+                const auto& a=initial.parts[j].vertices;
+                const auto& b=rewind.parts.at(j).vertices;
+                demand(a.size()==b.size(),"Rewound mesh changed vertex count");
+                for(size_t k=0;k<a.size();++k)
+                    demand(simd_length(a[k].position-b[k].position)<1e-5f,"Template animation failed to rewind");
+            }
+            std::cout<<"ANIMATED "<<part.animatedSkin<<" "<<p->at("setanimationstate")<<" delta="<<delta<<std::endl;
+        };
+        if(motionAudit){
+            for(const auto& inst:g->scene.instances)if(!inst.animatedSkin.empty()){
+                const auto* props=ScriptedBundlePlayer::binding(g->scene.objects,inst.sceneObject);
+                if(!props)continue;
+                VehicleNode node;node.mesh=inst.mesh;node.animatedSkin=inst.animatedSkin;node.properties=*props;
+                sampleMotion(std::vector<VehicleNode>{node},0,g->scene.meshes);
+            }
+            for(const auto& [id,p]:g->weapons.projectiles)
+                for(size_t n=0;n<p.model.nodes.size();++n)sampleMotion(p.model.nodes,n,g->weapons.meshes);
+        }
+        std::set<size_t> checkedModels;
+        std::map<uint64_t,VehicleProjectileVisual> launches;
+        std::map<uint64_t,uint64_t> firstPooledShot;
+        std::array<size_t,3> bases{SIZE_MAX,SIZE_MAX,SIZE_MAX};
+        if(flagAudit){
+            const auto& data=g->conquest;
+            for(size_t n=0;n<data.bases.size();++n)bases.at(data.bases[n].team)=n;
+            demand(bases[1]!=SIZE_MAX&&bases[2]!=SIZE_MAX,"Missing faction base");
+            // Exercise both teams with the level's own radii and return timer.
+            auto simulation=data;simulation.settings.scoreLimit=1;
+            for(int team:{1,2}){
+                ConquestState state(simulation);
+                auto from=bases[team],to=bases[3-team];
+                const auto& foe=data.bases[to];
+                ConquestPlayer p{11,team,true,foe.position};
+                state.advanceFlags(.1f,{p});
+                demand(state.flagCarriedBy(11)==foe.team,"Failed to pick up opposing flag");
+                p.controlledPosition=.5f*(p.controlledPosition+data.bases[from].position);
+                state.advanceFlags(.1f,{p});
+                p.alive=false;state.advanceFlags(.1f,{p});
+                demand(state.flags()[to].location==CaptureFlagState::Location::Dropped,"Flag not dropped on death");
+                state.advanceFlags(foe.returnSeconds,{});
+                demand(state.flags()[to].location==CaptureFlagState::Location::Home,"No automatic flag return");
+                p.alive=true;p.controlledPosition=foe.position;
+                ConquestPlayer other{22,foe.team,true,data.bases[from].position};
+                state.advanceFlags(.1f,{p,other});
+                p.controlledPosition=data.bases[from].position;
+                demand(state.advanceFlags(.1f,{p,other}).empty(),"Scored with missing home flag");
+                other.alive=false;
+                auto scored=state.advanceFlags(.1f,{p,other});
+                demand(scored.size()==1&&scored.front().first==p.id,"Failed to return flag or score");
+                state.advanceTickets(.1f,1,{});
+                demand(state.winner()==team,"CTF score limit did not end the round");
+            }
+        }
         const bool stationary=std::getenv("OB42_IDLE");
+        const bool combatAudit=std::getenv("OB42_COMBAT");
+        const char* fireSlot=std::getenv("OB42_FIRE_SLOT");
+        const bool useTrigger=std::getenv("OB42_TRIGGER");
+        const bool remoteSequence=std::getenv("OB42_REMOTE_SEQUENCE");
+        const bool cycleWeapons=std::getenv("OB42_CYCLE_WEAPONS");
+        const unsigned triggerEnd=std::getenv("OB42_TRIGGER_END")?std::stoul(std::getenv("OB42_TRIGGER_END")):138;
+        std::set<unsigned> captureFrames;
+        std::optional<M4> combatView;
+        if(auto view=std::getenv("OB42_COMBAT_VIEW")){
+            std::istringstream values(view);
+            float x,y,z,a,b,c;char comma;
+            demand(bool(values>>x>>comma>>y>>comma>>z>>comma>>a>>comma>>b>>comma>>c),"Invalid combat view");
+            combatView=originalRigidInverse(viewMatrix(V3{x,y,z},V3{a,b,c}));
+        }
+        if(auto frames=std::getenv("OB42_COMBAT_FRAMES")){
+            std::istringstream input(frames);
+            for(std::string t;std::getline(input,t,',');)captureFrames.insert(std::stoul(t));
+        }
+        std::map<std::string,uint64_t> botHands,botStations,localHands;
+        unsigned hitFrames=0,botProjectiles=0,botKills=0,muzzleEvents=0,impactEvents=0;
+        std::array<unsigned,3> killsByTeam{},shotsByTeam{};
+        std::shared_ptr<Audio> soundCheck;
+        std::map<std::string,unsigned> sampled;
+        std::set<uint64_t> emitted;
+        const char* auditMode=std::getenv("OB42_SOUND_AUDIT");
+        const bool fullSoundTrace=auditMode&&std::string(auditMode)=="full";
+        // The hosted round dispatches stop events while destroying its soldiers.
+        // Detach observers before their local counters go out of scope.
+        struct RestoreObservers {
+            std::function<void()> restore;
+            ~RestoreObservers(){if(restore)restore();}
+        } observers;
+        if(combatAudit){
+            auto* w=g->world.get();
+            observers.restore=[w,sound=w->weaponSound,event=w->weaponEvent,shot=w->handShot,
+                               killed=w->playerKilled,move=g->moveSound,game=g.get()]{
+                w->weaponSound=sound;w->weaponEvent=event;w->handShot=shot;w->playerKilled=killed;game->moveSound=move;
+            };
+        }
+        if(combatAudit&&std::getenv("OB42_SOUND_AUDIT")){
+            soundCheck=std::make_shared<Audio>(*g);
+            soundCheck->open(false);
+            for(auto& s:soundCheck->inspectBank().issues)std::cout<<"AUDIO_NOTE "<<s<<"\n";
+            for(auto& s:g->particleData.issues)std::cout<<"VISUAL_NOTE "<<s<<"\n";
+            if(std::getenv("OB42_ATTACHMENT_AUDIT"))for(const auto& [id,fx]:g->attachedEffects)
+                std::cout<<"BOUND "<<id<<" "<<fx.model<<" "<<fx.node<<" "<<fx.source.effect<<" "<<fx.source.engineControlled<<"\n";
+            for(auto& s:g->effectSounds.issues)std::cout<<"EFFECT_NOTE "<<s<<"\n";
+            if(g->particles)g->particles->onVisualError([](const std::string& source,const std::string& message){
+                std::cout<<"SKIP_VISUAL "<<source<<" "<<message<<std::endl;
+            });
+            g->world->weaponSound=[&,previous=g->world->weaponSound](const GameplaySoundEvent& e){
+                previous(e);
+                if(!e.stop)emitted.insert(e.owner);
+                if(sampled[e.performance]++<100){
+                    std::cout<<"SOUND_EVENT "<<played<<" "<<e.owner<<" "<<e.performance<<" bank="
+                             <<soundCheck->inspectBank().performances.count(canonical(e.performance))<<" stop="<<e.stop
+                             <<" dist="<<simd_length(e.position-g->camera.columns[3].xyz)<<" patches=";
+                    for(auto id:e.patches)std::cout<<id<<",";
+                    std::cout<<"\n";
+                }
+            };
+        }
+        if(combatAudit){
+            auto* world=g->world.get();
+            auto teamOf=[&,world](int player){
+                if(player!=world->localPlayerOwner().player.id&&g->bots)
+                    for(size_t i=0;i<g->bots->botCount();++i){
+                        const auto& p=g->bots->bot(i).player;
+                        if(p.id==player&&p.team>=1&&p.team<=2)return int(p.team);
+                    }
+                return 0;
+            };
+            world->playerKilled=[&,teamOf,previous=world->playerKilled](int attacker,int victim,bool friendly,const std::string& weapon){
+                if(!friendly&&attacker!=victim)if(auto team=teamOf(attacker)){++killsByTeam[team];++botKills;}
+                if(previous)previous(attacker,victim,friendly,weapon);
+            };
+            world->weaponEvent=[&,previous=world->weaponEvent](const VehicleWeaponEvent& event){
+                muzzleEvents+=event.kind==VehicleWeaponEvent::Kind::Muzzle;
+                impactEvents+=event.kind==VehicleWeaponEvent::Kind::Impact;
+                if(previous)previous(event);
+                using K=VehicleWeaponEvent::Kind;
+                if(soundCheck&&event.kind!=K::MuzzleMove&&event.kind!=K::MuzzlePose&&event.kind!=K::WeaponSoundMove&&event.kind!=K::MuzzleStop){
+                    std::string effect=event.effect;
+                    if((event.kind==K::Impact&&effect.empty())||
+                       (event.kind==K::EndEffect&&(event.materialEffect||event.attackerMaterial!=UINT32_MAX)))
+                        effect=g->effectSounds.collisionTemplate(event.attackerMaterial,event.targetMaterial,event.effectSelectionAngle);
+                    const auto origin=event.world.columns[3].xyz;
+                    const auto it=g->active.find({event.kind==K::Muzzle,event.owner});
+                    const bool live=g->particles&&it!=g->active.end()&&g->particles->hasSource(it->second.id);
+                    if(sampled[std::to_string(int(event.kind))+":"+effect]++<160)
+                        std::cout<<"FX_EVENT "<<played<<" "<<event.owner<<" "<<int(event.kind)<<" "<<effect<<" mat="
+                                 <<int(event.attackerMaterial)<<"/"<<int(event.targetMaterial)<<" live="<<live
+                                 <<" at="<<origin.x<<","<<origin.y<<","<<origin.z<<" snd="<<g->effectSounds.effect(effect).size()<<"\n";
+                }
+            };
+            world->handShot=[&,world,teamOf,previous=world->handShot](uint64_t id,const auto& weapon,
+                                         const auto& shot,const M4& pose,int player){
+                if(player==world->localPlayerOwner().player.id)++localHands[weapon.name];
+                else if(auto team=teamOf(player)){++shotsByTeam[team];++botProjectiles;}
+                if(previous)previous(id,weapon,shot,pose,player);
+            };
+        }
+        auto readShots=[&](const SoldierPlayerOwner& who){
+            for(const auto& [id,gun]:g->weapons.weapons){
+                auto shots=who.shotsFired(gun);
+                if(!shots)continue;
+                (gun.handheld?botHands:botStations)[id]+=shots;
+            }
+        };
+        auto reportShots=[&](){
+            if(g->bots)for(size_t slot=0;slot<g->bots->botCount();++slot)readShots(g->bots->bot(slot));
+            std::cout<<"HIT_FRAMES "<<hitFrames<<std::endl;
+            std::cout<<"CONTACT bot_hand="<<botProjectiles<<" axis="<<shotsByTeam[1]<<" allied="<<shotsByTeam[2]
+                     <<" bot_kills="<<botKills<<" axis="<<killsByTeam[1]<<" allied="<<killsByTeam[2]
+                     <<" muzzle="<<muzzleEvents<<" impact="<<impactEvents<<std::endl;
+            for(auto* group:{&localHands,&botHands,&botStations}){
+                uint64_t total=0;for(const auto& [id,n]:*group)total+=n;
+                std::cout<<"FIRE_AUDIT "<<(group==&localHands?"player":group==&botHands?"bot_foot":"bot_vehicle")<<" "<<total;
+                for(const auto& [id,n]:*group)std::cout<<" "<<id<<"="<<n;
+                std::cout<<std::endl;
+            }
+        };
         const bool replaySpawn=std::getenv("OB42_REDEPLOY");
         int drawEvery=90;
         if(auto v=std::getenv("OB42_DRAW_EVERY"))drawEvery=std::max(1,std::atoi(v));
@@ -945,6 +1501,19 @@ int main(int argc,char** argv){
             if(!entryTarget.empty()&&played>47&&!g->world->driving()&&!exited){
                 exited=true;std::cout<<"EXITED "<<entryTarget<<" tick="<<i<<std::endl;
             }
+            if(flagAudit&&played>0){
+                const auto& p=g->world->playerState();
+                const auto& state=*g->world->conquestState();
+                if(played==5||played==18){
+                    const auto& target=g->conquest.bases.at(bases.at(played==5?3-p.team:p.team));
+                    g->soldier->state().object.setPhysicsPosition(target.position+V3{.6f,.35f,0});
+                }
+                if(played==8){demand(state.flagCarriedBy(p.id)==3-p.team,"Live flag pickup failed");draw();}
+                if(played==22){
+                    demand(!state.flagCarriedBy(p.id)&&state.teamScores()[p.team]==1,"Live flag score failed");draw();
+                    std::cout<<"CTF verified team="<<p.team<<" bases="<<state.flags().size()<<" points=1"<<std::endl;
+                }
+            }
             if(mounted&&played==1){
                 demand(g->world->driving()&&g->soldier->seated(),"Vehicle spawn did not occupy a station");
                 entered=true;
@@ -957,6 +1526,8 @@ int main(int argc,char** argv){
                 for(size_t b=0;b<g->bots->botCount();++b){
                     auto& enemy=g->bots->bot(b).player;
                     if(enemy.team==int(f.team)||!enemy.alive)continue;
+                    if(auto* source=g->soldier->soldierTemplate())
+                        std::cout<<"ACTOR_DEATH player "<<source->name<<" frame="<<played<<std::endl;
                     g->world->damageSoldier(*g->soldier,100000.f,g->soldier->state().object.worldPosition(),
                         {enemy.id,false,false,{}});
                     demand(!g->world->playerState().alive&&deathVisible(),"Missing local death message");
@@ -973,12 +1544,62 @@ int main(int argc,char** argv){
                     auto* actor=owner.soldier();
                     if(!owner.player.alive||!actor||actor->dead())continue;
                     const bool wasSeated=actor->seated();
+                    if(auto* source=actor->soldierTemplate())
+                        std::cout<<"ACTOR_DEATH bot "<<source->name<<" frame="<<played<<std::endl;
                     actor->damageAt(100000.f,actor->state().object.worldPosition());
                     if(!owner.player.alive){waveLosses.insert(slot);mountedDeaths+=wasSeated;}
                 }
                 std::cout<<"WAVE begin="<<i<<" losses="<<waveLosses.size()
                          <<" seated="<<mountedDeaths<<std::endl;
                 demand(!waveLosses.empty(),"Wave test produced no real casualties");
+            }
+            if(combatAudit){
+                keys.held=0;
+                if(g->world->playerState().alive&&!g->world->driving()){
+                    auto& owner=g->world->localPlayerOwner();
+                    auto* inv=owner.hand.inventory.get();
+                    if(inv&&inv->selectedItem()){
+                        if(played==2){
+                            std::cout<<"KIT_LOAD "<<inv->kit()->name<<" active="<<inv->selectedIndex();
+                            for(auto& [n,item]:inv->items())std::cout<<" "<<n<<":"<<item->firearms().definition().name;
+                            std::cout<<std::endl;
+                        }
+                        if(fireSlot&&played==10)
+                            inv->select(std::stoi(fireSlot),0,g->world->frames()/30.);
+                        const unsigned elapsed=cycleWeapons?played%165:played;
+                        if(cycleWeapons&&!elapsed)keys.pressed|=Controls::Next;
+                        if(elapsed==33||elapsed==145||(remoteSequence&&(elapsed==113||elapsed==192||elapsed==240))){
+                            const auto& gun=inv->selectedItem()->firearms();
+                            std::cout<<"HAND "<<played<<" "<<inv->itemName()<<" rounds="<<gun.ammo()<<" serial="<<gun.fireSerial()<<" binding="<<gun.definition().input<<std::endl;
+                        }
+                        if(const auto* target=std::getenv("OB42_TOOL_TARGET")){
+                            if(played==30&&!std::strcmp(target,"self"))g->soldier->damage(20);
+                            if(played==30||played==145){
+                                auto& w=*g->world;
+                                std::cout<<"TOOL "<<played<<" hp="<<g->soldier->obstacleArmor()->hitpoints;
+                                for(size_t j=0;j<w.modelCount();++j)if(!w.modelRemoved(j)&&!w.modelDestroyed(j)&&w.modelDefinition(j).name==target){
+                                    auto& vehicle=w.dynamics(j);
+                                    auto* hull=vehicle.armorFor(0);if(!hull)continue;
+                                    if(played==30){
+                                        const auto center=w.modelWorld(j,0).columns[3].xyz;
+                                        auto pose=g->soldier->state().object.worldTransform();
+                                        pose.columns[3].xyz=center+V3{2.15f,.6f,0};
+                                        g->soldier->relocateLiving(pose);
+                                        w.damageVehicle(vehicle,0,hull->hitpoints*.22f,center,{});
+                                    }
+                                    std::cout<<" vehicle="<<j<<" hull="<<hull->hitpoints;break;
+                                }
+                                std::cout<<std::endl;
+                            }
+                        }
+                        if(remoteSequence){
+                            if(elapsed==125)keys.held=keys.pressed=Controls::Alt;
+                            if(elapsed==39||elapsed==209)keys.held=keys.pressed=Controls::Fire;
+                        }else if(useTrigger&&elapsed>=36&&elapsed<triggerEnd&&(elapsed-36)%17<13)
+                            keys.held=std::getenv("OB42_ALT_TRIGGER")?Controls::Alt:Controls::Fire;
+                        if(std::getenv("OB42_AIM_FLOOR")&&played>=10&&played<22)keys.dy=18;
+                    }
+                }
             }
             auto animation=g->startFrame(1./30,keys);ui.update(1.f/30);ui.feed.advance(1.f/30);
             if(waveSetting&&i>waveTick)for(size_t slot:waveLosses){
@@ -1046,11 +1667,92 @@ int main(int argc,char** argv){
                 }
                 activeBots=moved.size();
             }
+            if(motionAudit){
+                auto& world=*g->world;
+                for(size_t j=0;j<world.modelCount();++j)if(!world.modelRemoved(j)&&checkedModels.insert(j).second){
+                    const auto& model=world.modelDefinition(j);
+                    for(size_t n=0;n<model.nodes.size();++n)sampleMotion(model.nodes,n,g->vehicles.meshes);
+                    for(const auto& alt:model.destroyedRender)
+                        for(size_t n=0;n<alt.nodes.size();++n)sampleMotion(alt.nodes,n,g->vehicles.meshes);
+                }
+                if(played==5||played==35){
+                    uint64_t pool=0x73000000;
+                    for(const auto& [id,p]:g->weapons.projectiles){
+                        if(p.invisible||!std::any_of(p.model.nodes.begin(),p.model.nodes.end(),[](const auto& node){
+                            return node.properties.count("setcontinousrotationspeed")||node.properties.count("setanimationstate");}))continue;
+                        auto owner=std::find_if(g->weapons.weapons.begin(),g->weapons.weapons.end(),[&projectile=id](auto& gun){
+                            return canonical(gun.second.projectile)==projectile;});
+                        if(owner==g->weapons.weapons.end())continue;
+                        ++pool;
+                        auto& simulation=world.weaponProjectiles();
+                        const auto count=p.networkableInfo.empty()?0:simulation.prepareWeaponPool(pool,owner->second);
+                        VehicleWeaponShot shot;shot.weapon=owner->first;shot.projectile=id;
+                        shot.world.columns[3].xyz=g->soldier->state().object.worldPosition()+V3{float(pool%16)*4,70,8};
+                        const double now=world.frames()/30.;
+                        auto fire=[&,definition=&p]{
+                            return simulation.spawn(*definition,shot,&g->soldier->state().object,now,now,pool,
+                                                    world.localPlayerOwner().player.id);
+                        };
+                        // Cycle through the remaining pool so the second measured
+                        // launch actually reuses the same body, even for large magazines.
+                        if(played==35)for(size_t i=1;i<count;++i)
+                            demand(simulation.resetProjectile(fire()),"Missing intermediate pool slot");
+                        const auto key=fire();
+                        if(count){
+                            if(played==5)firstPooledShot.emplace(pool,key);
+                            else demand(firstPooledShot.at(pool)==key,"Weapon did not reuse its first slot");
+                        }
+                        for(auto& v:world.projectileVisuals())if(v.owner==key){
+                            if(count&&played==35)demand(v.activation==2,"Pool failed to advance activation");
+                            demand(v.ageTicks==0,"Reused projectile animation clock");launches[key]=v;
+                        }
+                        demand(launches.count(key),"Launched projectile has no visual");
+                    }
+                }
+                if(played==16||played==46){
+                    for(const auto& v:world.projectileVisuals())if(launches.count(v.owner)){
+                        auto& before=launches.at(v.owner);
+                        demand(v.ageTicks>0&&v.activation==before.activation,"Projectile presentation clock stalled");
+                        const auto& model=v.variant?*v.variant:g->weapons.projectiles.at(v.projectile).model;
+                        for(size_t n=1;n<model.nodes.size();++n)if(model.nodes[n].properties.count("setcontinousrotationspeed")){
+                            float delta=0;
+                            for(int axis=0;axis<3;++axis)delta+=simd_length(v.localPose(n,model).columns[axis].xyz-before.localPose(n,model).columns[axis].xyz);
+                            std::cout<<"ROTATION "<<v.projectile<<" delta="<<delta<<std::endl;
+                        }
+                        std::cout<<"LAUNCH "<<v.projectile<<" age="<<v.ageTicks<<" activation="<<v.activation<<std::endl;
+                        world.weaponProjectiles().resetProjectile(v.owner);launches.erase(v.owner);
+                    }
+                    demand(launches.empty(),"Test shot vanished in clear space");
+                }
+            }
+            if(traceVehicles&&i%std::max(1,std::atoi(traceVehicles))==0){
+                auto& world=*g->world;
+                for(size_t n=0;n<world.modelCount();++n){
+                    if(world.modelRemoved(n))continue;
+                    const auto& model=world.modelDefinition(n);auto pose=world.modelWorld(n,0);
+                    const auto p=pose.columns[3].xyz,d=pose.columns[2].xyz;float rpm=0;
+                    for(size_t j=0;j<model.nodes.size();++j)if(model.nodes[j].type=="engine"){
+                        auto state=world.dynamics(n).engineState(j);
+                        if(std::abs(state.rpm)>std::abs(rpm))rpm=state.rpm;
+                    }
+                    std::cout<<"VEHICLE "<<world.frames()<<" "<<n<<" "<<model.name<<" "<<p.x<<" "<<p.y<<" "<<p.z
+                             <<" "<<d.x<<" "<<d.y<<" "<<d.z<<" "<<rpm<<" "<<world.modelDestroyed(n)<<" "<<model.spawner<<"\n";
+                }
+            }
             if(extended&&i%300==299)std::cout<<"TRAVEL step="<<i+1<<" team1="<<progress[1]<<" team2="<<progress[2]
                 <<" driving="<<drivingProgress[1]<<"/"<<drivingProgress[2]<<" nearest="<<nearest[1]<<"/"<<nearest[2]
                 <<" moved="<<moved.size()<<" occupied="<<vehicles.size()<<std::endl;
-            if((i%drawEvery)==0||played==35||(fireTest&&entered&&!exited)){
-                render.render(display.w,display.h,1.f/30,std::move(animation));ui.paint(paint);glFinish();
+            const bool capture=captureFrames.erase(played)>0;
+            if(capture||(i%drawEvery)==0||played==35||(fireTest&&entered&&!exited)){
+                auto camera=g->camera;
+                auto hands=g->handsVisible;
+                if(capture&&combatView){g->camera=*combatView;g->handsVisible=false;}
+                render.render(display.w,display.h,1.f/30,std::move(animation));
+                if(capture&&combatView){g->camera=camera;g->handsVisible=hands;}
+                else ui.paint(paint);
+                glFinish();
+                if(capture)saveFrame("combat"+std::to_string(played));
+                if(combatAudit&&g->world->localHitIndicationTime>0)++hitFrames;
                 remoteDraws+=render.attachmentDraws[2];mountedDraws+=render.attachmentDraws[3];
                 for(auto& t:render.visibleTracers())if(t.first&&launched.count(t.id))
                     displayed.insert(t.id);
@@ -1060,11 +1762,37 @@ int main(int argc,char** argv){
                 if(i%15==14)behaviorTrace.observe(*g,i+1);
                 behaviorTrace.observeSteering(*g,i+1);
             }
+            if(soundCheck){
+                soundCheck->update(1.f/30);
+                float pcm[3200]{},peak=0;
+                for(auto& v:soundCheck->checkVoices())if(emitted.count(v.owner)||std::getenv("OB42_SCENE_VOICES")){
+                    if(fullSoundTrace||sampled[v.performance+":"+v.recording+":"+std::to_string(v.owner)]++<4)
+                        std::cout<<"VOICE "<<played<<" "<<v.owner<<" "<<v.performance<<" "<<v.patch<<" "<<v.recording
+                                 <<" gain="<<std::max(std::abs(v.left),std::abs(v.right))<<" cursor="<<v.cursor<<" loop="<<v.loop<<"\n";
+                }
+                soundCheck->checkBlock(pcm,1600,48000);
+                for(float v:pcm){
+                    demand(std::isfinite(v),"Nonfinite mixed audio");
+                    peak=std::max(peak,std::abs(v));
+                }
+                if(fullSoundTrace||(played>30&&played<330))std::cout<<"MIX "<<played<<" peak="<<peak<<" particles="
+                    <<(g->particles?g->particles->activeParticles():0)<<" applied="<<g->active.size()<<"\n";
+            }
             g->finish(1.f/30);
+            if(soundCheck&&waveSetting&&g->particles&&(i==waveTick+6||i==waveTick+370)){
+                std::map<std::string,unsigned> models;
+                for(const auto& mesh:g->particles->meshes())++models[mesh.mesh];
+                for(const auto& [name,count]:models)std::cout<<"WAVE_MESH "<<i<<" "<<name<<" "<<count<<"\n";
+            }
+            if(soundCheck&&i%12==0&&std::getenv("OB42_ATTACHMENT_AUDIT")){
+                for(const auto& [id,fx]:g->attachedEffects)if(fx.running&&g->particles->hasSource(id))
+                    std::cout<<"ATTACH "<<i<<" "<<id<<" "<<fx.model<<" "<<fx.node<<" "<<fx.source.effect<<" "<<fx.source.engineControlled<<"\n";
+            }
             // A scheduled casualty wave can outlast the local respawn check.
             if(!extended&&!waveSetting&&(!(mounted||!entryTarget.empty())||exited)&&(!respawn||respawnTick>=0)&&played>=60&&(!g->bots||(activeBots>0&&i>=int(firstSpawn)+120)))break;
         }
         behaviorTrace.finish();
+        if(combatAudit)reportShots();
         if(waveSetting){
             std::cout<<"WAVE losses="<<waveLosses.size()<<" returned="<<waveReturned.size()
                      <<" lastDelay="<<(lastReturn-waveTick)/30.f

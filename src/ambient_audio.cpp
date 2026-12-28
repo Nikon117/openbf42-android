@@ -5,6 +5,7 @@
 #include "jeep_live.hpp"
 #include <iostream>
 #include <sstream>
+#include <string_view>
 #pragma STDC FP_CONTRACT OFF
 namespace bf {
 namespace {
@@ -67,6 +68,46 @@ std::string componentSoundScript(Vfs& files,const VehicleModel& model,const Vehi
     std::clog<<"Resolved vehicle sound "<<node.name<<" "<<path<<" -> "<<*choices.begin()<<"\n";
     return *choices.begin();
 }
+// A persistent effect on a vehicle part can already own the body's
+// entire loop. Preserve any other layers, including a separate ignition.
+bool attachedLoop(const VehicleModels::EffectBindings* fx,const VehicleCollisionGraph& graph,size_t owner,
+        const GameplaySoundBank& bank,const GameplaySoundPerformance& sound){
+    if(!fx||sound.patches.size()!=1||sound.patches[0].layers.size()!=1)return false;
+    const auto& layer=sound.patches.front().layers.front().sound;
+    if(!layer.loop||!layer.sample)return false;
+    for(size_t i=0;i<graph.model.nodes.size();++i){
+        const auto& part=graph.model.nodes[i];
+        // An adjacent seat, a wheel contact or a weapon may happen to
+        // share the recording. None of them represents this body's loop.
+        if(i!=owner&&graph.modelIndex.controlOwner(i)!=owner)continue;
+        if(part.type=="spring"||part.type=="engine")continue;
+        bool independent=false;
+        for(int j=int(i);j>=0&&size_t(j)!=owner;j=graph.model.nodes[j].parent){
+            const auto& type=graph.model.nodes[j].type;
+            if(type=="firearms"||type=="handfirearms"||type=="lodobject"||type=="projectile"){
+                independent=true;break;
+            }
+        }
+        if(independent)continue;
+        auto links=fx->attached.find(part.name);
+        if(links==fx->attached.end())continue;
+        for(const auto& child:links->second){
+            auto bundle=fx->definitions.find(child.name);
+            if(bundle==fx->definitions.end())continue;
+            const auto& props=bundle->second.properties;
+            auto ttl=props.find("timetolive");
+            if(ttl==props.end()||canonical(ttl->second).rfind("crd_none/-1/",0)!=0||
+               props.count("mindistanceunderwatersurface"))continue;
+            for(const auto& key:bundle->second.soundScripts){
+                auto s=bank.performances.find(key);
+                if(s==bank.performances.end())continue;
+                for(const auto& group:s->second.patches)for(const auto& other:group.layers)
+                    if(other.sound.loop&&other.sound.sample==layer.sample)return true;
+            }
+        }
+    }
+    return false;
+}
 bool soundReleased(const VehicleDynamics& body,size_t index){
     if(body.graph.nodes[index]->object.destroyed)return true;
     // Bundle forwards message 21 to its children. SimpleObject releases its
@@ -91,9 +132,9 @@ void AreaSoundDefinition::addLinePoint(V2 point){
     const float x=(point.x<0?-radius:radius)*2.f,z=(point.y<0?-radius:radius)*2.f;
     include(*this,V3{point.x+x,0,point.y+z});
 }
-AreaSoundDefinition AreaSoundDefinition::load(const SceneObject& object){
+AreaSoundDefinition AreaSoundDefinition::loadCommands(const decltype(SceneObject::areaCommands)& commands){
     AreaSoundDefinition out;
-    for(const auto& [command,arg]:object.areaCommands){auto v=values(arg);
+    for(const auto& [command,arg]:commands){auto v=values(arg);
         if(command=="objecttemplate.triggerradius"||command=="triggerradius"){
             demand(v.size()==1,"Invalid AreaObject triggerRadius");out.setTriggerRadius(v[0]);
         }else if(command=="objecttemplate.addlinepoint"||command=="addlinepoint"){
@@ -118,7 +159,8 @@ AreaSoundSample originalAreaSoundSample(const AreaSoundDefinition& a,V3 object,V
     if(closest>=a.radius*a.radius)return out;
     out.action=AreaSoundSample::Action::Play;out.pose.columns[3]={selected.x,object.y,selected.y,1};return out;
 }
-AmbientSoundCatalog AmbientSoundCatalog::load(Vfs& v,const Scene& scene,GameplaySoundBank& bank,const VehicleModels* vehicles){
+AmbientSoundCatalog AmbientSoundCatalog::load(Vfs& v,const Scene& scene,GameplaySoundBank& bank,const VehicleModels* vehicles,
+        const std::map<int,std::string>& languages,int listenerTeam){
     AmbientSoundCatalog out;uint64_t owner=environmentOwner;
     for(const auto& object:scene.objects)for(const auto& script:object.soundScripts){
         try{bank.load(v,script,"");AmbientSoundBinding binding;binding.owner=++owner;binding.objectId=object.objectId;binding.performance=script;binding.rotation=object.type=="rotationalbundle";
@@ -130,13 +172,24 @@ AmbientSoundCatalog AmbientSoundCatalog::load(Vfs& v,const Scene& scene,Gameplay
         out.environment.clear();try{bank.load(v,script,"");out.environment=script;}catch(const std::exception& error){out.issues.push_back(script+": "+error.what());}
     }
     if(vehicles){
+        out.attachedEffects=vehicles->effectBindings;
+        auto local=languages.find(listenerTeam);
+        if(local==languages.end())local=languages.begin();
+        const std::string initial=local==languages.end()?std::string{}:local->second;
         std::set<std::string> attempted;
         auto collect=[&](const VehicleModel& model){
             for(const auto& node:model.nodes){
                 if(!vehicleSoundNode(node.type))continue;
                 for(const auto& script:node.soundScripts)if(attempted.insert(script).second)try{
-                    bank.load(v,componentSoundScript(v,model,node,script),"",script);
-                    if(!bank.performances.at(script).patches.empty())out.vehiclePerformances.insert(script);
+                    const auto file=componentSoundScript(v,model,node,script);
+                    bank.load(v,file,initial,script);
+                    const auto& sound=bank.performances.at(script);
+                    if(sound.localized)for(const auto& [team,lang]:languages){
+                        auto& key=out.vehicleLanguages[script][team];
+                        key=lang==initial?script:script+"@"+canonical(lang);
+                        if(key!=script)bank.load(v,file,lang,key);
+                    }
+                    if(!sound.patches.empty())out.vehiclePerformances.insert(script);
                 }catch(const std::exception& error){out.issues.push_back(node.source+": "+node.name+": "+error.what());}
             }
         };
@@ -159,6 +212,31 @@ void AmbientSoundState::sampleVehicle(VehicleSource& source,const JeepLiveWorld&
         return source.attached&&world.drivenModel()==source.model&&world.firstPersonVehicleCamera()&&
                world.occupiedControlNode()==graph.modelIndex.controlOwner(source.node);
     };
+    if(source.kind==VehicleSource::Control){
+        // These are station greetings or activation cues. Do not play a map
+        // full of radio messages on load, or repeat a cue on camera changes.
+        const bool seated=world.drivenModel()==source.model&&world.occupiedControlNode()==source.node;
+        if(!seated){
+            if(source.playing)audio.remove(source.owner);
+            source.playing=false;
+            return;
+        }
+        std::string_view key=source.script;
+        auto variants=catalog.vehicleLanguages.find(source.script);
+        if(variants!=catalog.vehicleLanguages.end()){
+            auto voice=variants->second.find(world.playerState().team);
+            if(voice!=variants->second.end())key=voice->second;
+        }
+        if(!source.playing||source.activeVoice!=key){
+            if(source.playing)audio.remove(source.owner);
+            source.activeVoice=key;
+            GameplaySoundEvent e;e.owner=source.owner;e.performance=source.activeVoice;
+            e.pose=pose;e.position=pose.columns[3].xyz;e.attachToListener=attach();
+            audio.event(e);source.playing=true;
+        }
+        audio.move(source.owner,pose,attach());
+        return;
+    }
     if(source.kind==VehicleSource::Rotation){
         const auto speed=body.rotationSoundModifier(source.node);
         if(!speed||(!source.playing&&*speed<=0))return;
@@ -206,14 +284,24 @@ void AmbientSoundState::frameVehicles(const JeepLiveWorld& world,GameplaySoundSc
             if(!vehicleSoundNode(node.type))continue;
             for(const auto& script:node.soundScripts)if(catalog.vehiclePerformances.count(script)){
                 VehicleSource source{vehiclesSeen,n,++nextVehicleOwner,script};
-                bool motion=false;
-                for(const auto& patch:audio.definition().performances.at(script).patches)
-                    for(const auto& layer:patch.layers)for(const auto& effect:layer.sound.effects)
-                        motion|=effect.source==SoundEnvelope::Source::Speed||effect.source==SoundEnvelope::Source::Acceleration;
+                bool motion=false,driven=false;
+                const auto& sound=audio.definition().performances.at(script);
+                for(const auto& patch:sound.patches)for(const auto& layer:patch.layers)for(const auto& effect:layer.sound.effects){
+                    motion|=effect.source==SoundEnvelope::Source::Speed||effect.source==SoundEnvelope::Source::Acceleration;
+                    driven|=effect.source==SoundEnvelope::Source::Engine;
+                }
                 if(node.type=="landinggear")source.kind=VehicleSource::Gear;
                 else if(node.type=="rotationalbundle"&&!motion)source.kind=VehicleSource::Rotation;
                 else if(motion)source.kind=VehicleSource::Motion;
-                else if(node.type!="simpleobject"&&node.type!="bundle")continue;
+                else if(node.type=="playercontrolobject"){
+                    // Leave RPM/servo-controlled layers to their own producers.
+                    if(driven)continue;
+                    bool station=sound.localized;
+                    for(size_t j=0;!station&&j<graph.model.nodes.size();++j)
+                        station=graph.model.nodes[j].type=="camera"&&graph.modelIndex.controlOwner(j)==n;
+                    if(station)source.kind=VehicleSource::Control;
+                    else if(attachedLoop(catalog.attachedEffects.get(),graph,n,audio.definition(),sound))continue;
+                }else if(node.type!="simpleobject"&&node.type!="bundle")continue;
                 auto attached=node.properties.find("setattachtolistener");
                 source.attached=attached!=node.properties.end()&&attached->second=="1";
                 vehicleSources.push_back(std::move(source));

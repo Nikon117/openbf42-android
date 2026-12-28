@@ -7,9 +7,28 @@
 #include <fstream>
 #include <set>
 namespace bf {
+CustomGameProperties::Field CustomGameProperties::field(const std::string& name) {
+    // The console also resolves set-prefixed names to writable properties.
+    if(name=="game.customgamename"||name=="game.setcustomgamename")return &CustomGameProperties::displayName;
+    if(name=="game.customgameversion"||name=="game.setcustomgameversion")return &CustomGameProperties::version;
+    if(name=="game.customgameurl"||name=="game.setcustomgameurl")return &CustomGameProperties::url;
+    if(name=="game.customgameinfo"||name=="game.setcustomgameinfo")return &CustomGameProperties::description;
+    return nullptr;
+}
+std::optional<std::string> CustomGameProperties::readProperty(const std::string& name)const {
+    // Only retry get-prefixed names for these registered properties.
+    // Some other getX names are methods with their own implementations.
+    if(auto key=field(name.rfind("game.getcustomgame",0)==0?"game."+name.substr(8):name))return this->*key;
+    return {};
+}
+std::optional<std::string> LevelScriptContext::readProperty(const std::string& name)const {
+    if(name=="game.servername"||name=="game.setservername")return serverName;
+    if(auto text=mod_.readProperty(name))return text;
+    return LevelScriptMode::readProperty(name);
+}
 std::optional<std::string> LevelScriptMode::readProperty(const std::string& name)const {
     // Stream formatting in the original PPC at 0x5de10c and 0x55d6c8.
-    if(name=="game.gamemode"){
+    if(name=="game.gamemode"||name=="game.getgamemode"||name=="game.setgamemode"){
         switch(role){
         case Role::Single:return "GMSingle";
         case Role::Client:return "GMClient";
@@ -18,7 +37,10 @@ std::optional<std::string> LevelScriptMode::readProperty(const std::string& name
         }
         return "GMInvalid";
     }
-    if(name=="game.gameplaymode"){
+    // The level scene uses full object detail (VideoHigh.con). Render
+    // resolution scaling is separate and does not remove geometry.
+    if(name=="game.setgraphicsquality"||name=="game.graphicsquality")return "3";
+    if(name=="game.gameplaymode"||name=="game.getgameplaymode"||name=="game.setgameplaymode"){
         switch(gameplay){
         case 1:return "GPM_CTF";
         case 2:return "GPM_CQ";
@@ -47,6 +69,7 @@ std::string resolveGeometryFile(const Vfs& assets,const std::string& prefix,std:
 void Vfs::mount(const std::filesystem::path& path) {
     auto archive=std::make_unique<Archive>(path);
     size_t id=archives_.size();
+    soldierSources_.reset();
     levelTextureDirectories_.clear();
     // Fully parse before changing the index; later mounts win.
     for(size_t i=0;i<archive->entries().size();++i) index_[canonical(archive->entries()[i].name)]={id,i};
@@ -54,6 +77,7 @@ void Vfs::mount(const std::filesystem::path& path) {
 }
 void Vfs::mountOriginalArchive(const std::filesystem::path& path,const std::string& archiveName) {
     cacheOriginalArchive(path,archiveName);
+    soldierSources_.reset();
 }
 void Vfs::cacheOriginalArchive(const std::filesystem::path& path,const std::string& archiveName)const {
     if(std::find(paths_.begin(),paths_.end(),path)!=paths_.end())return;
@@ -71,7 +95,7 @@ void Vfs::cacheOriginalArchive(const std::filesystem::path& path,const std::stri
     levelTextureDirectories_.clear();
 }
 void Vfs::setOriginalSearchRoots(std::vector<std::filesystem::path> roots) {
-    looseRoots_=std::move(roots);looseCache_.clear();
+    looseRoots_=std::move(roots);looseCache_.clear();soldierSources_.reset();
 }
 void Vfs::openDeferredOriginalGroup(const std::string& name)const {
     auto deferred=deferredOriginalGroups_.find(name);

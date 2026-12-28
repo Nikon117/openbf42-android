@@ -3,6 +3,7 @@
 #include "console_arguments.hpp"
 #include "console_reused_float.hpp"
 #include <simd/simd.h>
+#include <algorithm>
 #include <optional>
 #include <map>
 #include <vector>
@@ -17,6 +18,36 @@ inline void selectTemplateChild(const std::vector<std::string>& words,int& activ
     int member;
     if((in>>member)&&member>=0&&size_t(member)<childCount)activeMember=member;
 }
+// BundleTemplate::removeTemplate (PC 0x566ef0) erases one zero-based
+// member and closes the gap. Some scripts supply a name. Accept that form
+// only when it identifies exactly one child of this particular parent.
+template<class Children>std::optional<size_t> removeTemplateChild(
+        const std::string& token,int& active,Children& children){
+    if(token.empty())return {};
+    size_t index=0;std::istringstream word(token);word.imbue(std::locale::classic());
+    if(!(word>>index)||!(word>>std::ws).eof()){
+        index=children.size();
+        for(size_t i=0;i<children.size();++i)if(children[i].name==token){
+            if(index!=children.size())return {};
+            index=i;
+        }
+    }
+    if(index>=children.size())return {};
+    children.erase(children.begin()+index);
+    if(active==int(index))active=-1;
+    else if(active>int(index))--active;
+    return index;
+}
+template<class Map,class List>void remapChildMetadata(size_t removed,Map& variants,List& ik){
+    Map retained;
+    for(const auto& [id,count]:variants)if(id!=removed)retained.emplace(id-(id>removed),count);
+    variants.swap(retained);
+    ik.erase(std::remove_if(ik.begin(),ik.end(),[&](auto& slot){
+        if(slot.childIndex==int(removed))return true;
+        if(slot.childIndex>int(removed))--slot.childIndex;
+        return false;
+    }),ik.end());
+}
 inline std::optional<size_t> originalTemplateChildMember(
         const std::vector<std::string>& words,int activeMember,size_t childCount){
     if(words.size()!=1&&words.size()!=2)return {};
@@ -29,6 +60,12 @@ inline std::optional<size_t> originalTemplateChildMember(
     }
     if(member<0||size_t(member)>=childCount)return {};
     return size_t(member);
+}
+template<class Children>void setTemplateChildVariants(const std::vector<std::string>& words,int active,Children& children){
+    const auto index=originalTemplateChildMember(words,active,children.size());
+    if(!index)return;
+    int count=0;std::istringstream in(words[0]);in.imbue(std::locale::classic());
+    if(in>>count)children[*index].variants=unsigned(std::max(0,count));
 }
 inline std::optional<std::pair<size_t,simd::float3>> originalTemplateChildTransformValue(
         const std::vector<std::string>& words,int activeMember,size_t childCount){
@@ -50,6 +87,13 @@ struct TemplatePlacementHistory {
     using Field=std::pair<size_t,bool>;
     std::map<Field,std::string> invalid;
     std::vector<unsigned char> established;
+    void remove(size_t member){
+        if(member<established.size())established.erase(established.begin()+member);
+        decltype(invalid) retained;
+        for(auto& [key,value]:invalid)if(key.first!=member)
+            retained[{key.first-(key.first>member),key.second}]=std::move(value);
+        invalid.swap(retained);
+    }
     bool unresolved(size_t i) const {
         return invalid.count({i,false})||invalid.count({i,true});
     }

@@ -90,7 +90,7 @@ void bindConquestDebriefing(SpawnMenuView& view,const ConquestState& game,int te
     bindConquestDebriefingHeading(view,game,team,lexicon);
     view.numbers["StartingGame"]=0; // the local skirmish branch
     view.numbers["Debriefing/ShowHeading"]=1;
-    view.strings["AlliedTicket"]=std::to_string(game.tickets()[2]);view.strings["AxisTicket"]=std::to_string(game.tickets()[1]);
+    view.strings["AlliedTicket"]=std::to_string(game.teamScores()[2]);view.strings["AxisTicket"]=std::to_string(game.teamScores()[1]);
     view.strings["AlliedTicketFlagLoad"]=alliedFlag;view.strings["AxisTicketFlagLoad"]=axisFlag;
     std::string body;
     if(!game.playing()&&game.victoryType()!=0&&(team==1||team==2)) {

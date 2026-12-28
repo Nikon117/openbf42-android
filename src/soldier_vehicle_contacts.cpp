@@ -34,14 +34,19 @@ void SoldierVehicleContacts::addPlaced(VehicleCollisionGraph& graph,const Vehicl
     addTarget(graph,nullptr,false,&body);
 }
 void SoldierVehicleContacts::addTarget(VehicleCollisionGraph& graph,VehicleDynamics* live,bool initial,const VehicleRootPhysics* placed) {
-    if(!graph.nodes.front()->hasResponse||!(graph.nodes.front()->object.flags&0x200))return;
+    // The shared grid serves both collisions (0x200) and pickup queries
+    // (0x400). Inventory-only Kit roots still have a position and a pickup
+    // flag. Register them without synthesizing a mesh or response component.
+    const auto& base=*graph.nodes.front();
+    const bool pickup=live&&(base.object.flags&0x400)&&graph.model.nodes.front().type=="kit";
+    if(!pickup&&(!base.hasResponse||!(base.object.flags&0x200)))return;
     // Keep the same mass as VehicleDynamics, including its constructor
     // default for mobile effect carriers. Static responses have no mass.
     auto& root=*graph.nodes.front();float mass=0;
     const auto& source=graph.model.nodes.front();
     if(root.mobile)mass=live?live->parameters.mass:(source.properties.count("mass")?source.scalar("mass"):1.f);
     auto t=std::make_unique<Target>();t->graph=&graph;t->live=live;t->placedBody=placed;t->mass=mass;
-    t->order=graph.responseOrder();
+    if(base.hasResponse&&(base.object.flags&0x200))t->order=graph.responseOrder();
     t->rootResponse=std::find(t->order.begin(),t->order.end(),size_t(0))!=t->order.end();
     t->checked.resize(graph.nodes.size());t->ladders.resize(graph.nodes.size());
     for(size_t i=0;i<graph.nodes.size();++i){

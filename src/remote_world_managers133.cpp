@@ -186,9 +186,7 @@ void RemoteScoreManager::receiveNetworkUpdate(net::NetworkBitReader& source,bool
     source=bits;
 }
 AiStartupCommandResult RemoteScoreManager::dispatch(const AiStartupCommand& c){
-    const auto name=canonical(c.name);if(name.rfind("scoremanager.",0)!=0)return {};
-    try{demand(c.args.size()==1,"Score weight requires one integer argument");weights.applyScript(c.name+" "+c.args[0],c.source.file);return {AiStartupCommandStatus::Applied,{}};}
-    catch(const std::exception& e){return {AiStartupCommandStatus::Rejected,e.what()};}
+    return weights.dispatch(c);
 }
 const RemoteTeamScore& RemoteScoreManager::team(unsigned id)const{demand(id==1||id==2,"Invalid original score team");return teams_[id-1];}
 bool RemoteScoreManager::bindHud(SpawnMenuView& view,uint32_t mode,bool playing,const SpawnMapProfile& map,bool mapFullscreen)const{

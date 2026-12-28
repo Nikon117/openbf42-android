@@ -10,10 +10,17 @@
 #include <stdexcept>
 
 namespace bf {
-std::vector<std::string> originalMenuLevelOrder(Vfs& files,const MenuLexicon& locale){
+static std::vector<std::string> menuLevelOrder(Vfs& files,const MenuLexicon& locale,
+        const std::map<std::string,const FrontLevel*>* playable){
     const auto directories=files.findOriginalDirectories("Bf1942/Levels/");
     std::vector<std::pair<std::u32string,std::string>> localized;
-    for(const auto& directory:directories)localized.emplace_back(locale.at(directory),directory);
+    for(const auto& directory:directories){
+        auto label=locale.at(directory);
+        // Distinct modes can share a localized name. Select an eligible
+        // directory before de-duplicating; empty labels hide inherited maps.
+        if(playable&&(!playable->count(canonical(directory))||label.empty()||!label.front()))continue;
+        localized.emplace_back(std::move(label),directory);
+    }
     // initLevels first sorts localized wide strings, then scans the original
     // directory list for each exact match. Equivalent names retain that order.
     std::stable_sort(localized.begin(),localized.end(),[](const auto& a,const auto& b){return a.first<b.first;});
@@ -29,12 +36,16 @@ std::vector<std::string> originalMenuLevelOrder(Vfs& files,const MenuLexicon& lo
     }
     return result;
 }
+std::vector<std::string> originalMenuLevelOrder(Vfs& files,const MenuLexicon& locale){
+    return menuLevelOrder(files,locale,nullptr);
+}
 namespace {
 std::vector<FrontLevel> readLevels(const std::vector<std::filesystem::path>& archives,
     const std::function<void(Vfs&,const std::filesystem::path&)>& mount,bool singleOnly,Vfs* sharedFiles=nullptr){
     std::vector<bf::FrontLevel> levels;
     for(const auto& archive:archives){
         Vfs files;mount(files,archive);
+        const auto readProperty=[&](const std::string& key){return files.levelScriptMode.readProperty(key);};
         bf::FrontLevel level;level.archive=archive;level.name=archive.stem().string();
         auto prefix="bf1942/levels/"+canonical(level.name)+"/";
         std::replace(level.name.begin(),level.name.end(),'_',' ');
@@ -60,6 +71,29 @@ std::vector<FrontLevel> readLevels(const std::vector<std::filesystem::path>& arc
                 break;
             }
         }
+        // Read only the map's music declarations here. Do not execute the
+        // object, AI and terrain setup just to build the level catalogue.
+        const auto levelInit=prefix+"init.con";
+        if(files.contains(levelInit)){
+            auto text=files.text(levelInit);
+            auto folded=canonical(text);
+            if(folded.find("game.setloadmusicfilename")!=std::string::npos||
+               folded.find("game.setbackgroundmusic")!=std::string::npos){
+                AiStartupConsole tracks([&](const auto& path)->std::optional<std::string>{
+                    if(canonical(path)==levelInit)return text;
+                    return {};
+                },[&](const AiStartupCommand& cmd){
+                    if(cmd.args.size()==1){
+                        if(canonical(cmd.name)=="game.setloadmusicfilename")level.loadMusic=cmd.args[0];
+                        else if(canonical(cmd.name)=="game.setbackgroundmusic")level.backgroundMusic=cmd.args[0];
+                    }
+                    return AiStartupCommandResult{AiStartupCommandStatus::Applied,{}};
+                });
+                tracks.projectCommand=[](const auto& key){return key=="game.setloadmusicfilename"||key=="game.setbackgroundmusic";};
+                tracks.readProperty=readProperty;
+                tracks.run({levelInit,{}});
+            }
+        }
         AiStartupConsole console([&](const std::string& file)->std::optional<std::string>{
             if(files.contains(file))return files.text(file);
             if(sharedFiles&&sharedFiles->contains(file))return sharedFiles->text(file);
@@ -77,11 +111,12 @@ std::vector<FrontLevel> readLevels(const std::vector<std::filesystem::path>& arc
             else if(key=="game.setmultiplayerbriefingmaptype")level.conquestType=value;
             else if(key=="game.setloadpicture")level.loadPicture=value;
             else if(key=="game.setbackgroundmusic")level.backgroundMusic=value;
+            else if(key=="game.setloadmusicfilename")level.loadMusic=value;
             else if(key=="game.setserverinfoicon")level.serverInfoIcon=value;
             else return {};
             return {AiStartupCommandStatus::Applied,{}};
         });
-        console.relativePaths=true;
+        console.relativePaths=true;console.readProperty=readProperty;
         const auto init=prefix+"menu/init.con";
         if(files.contains(init)){
             console.run({init,{}});
@@ -103,7 +138,7 @@ std::vector<FrontLevel> FrontLevel::skirmishRows(const std::vector<FrontLevel>& 
     for(const auto& row:catalogue)
         if(row.available[1]||row.available[2])eligible.emplace(canonical(row.directory),&row);
     std::vector<FrontLevel> rows;
-    for(const auto& directory:originalMenuLevelOrder(files,locale))
+    for(const auto& directory:menuLevelOrder(files,locale,&eligible))
         if(const auto it=eligible.find(canonical(directory));it!=eligible.end())rows.push_back(*it->second);
     return rows;
 }

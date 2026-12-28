@@ -45,6 +45,7 @@ struct GameUI {
     ConquestRoundAction result=ConquestRoundAction::None;
     GameUI(Match& match,const MenuLexicon& strings,const std::string& name):
         m(match),world(*m.world),lex(strings),responses(m,strings,feed,state,icons,name){
+        spawn.selectedKit=kit.selectedKit=m.kit;
         auto& files=m.assets;auto& prefix=m.terrain.prefix;
         auto data=files.read("menu/ingame");
         deployment=SpawnMenuProfile::load(files);
@@ -63,7 +64,7 @@ struct GameUI {
         icons=GameplayMapProfile::load(files,prefix);
         hud=HudProfile::load(files);field.load(m,data);
         cross=CrosshairProfile::load(files,files.text("Settings/Profiles/Default/GeneralOptions.con"),files.text("Settings/ServerSettings.con"));
-        viewDistance=WorldFog::load(files.text(prefix+"/init.con")).viewDistance;
+        viewDistance=m.levelRender.fog.viewDistance;
         std::istringstream options(files.text("Settings/Profiles/Default/GeneralOptions.con"));
         for(std::string line;std::getline(options,line);){
             std::istringstream in(line);std::string name;int value;
@@ -72,7 +73,7 @@ struct GameUI {
         responses.connect(messages);
         spawn.activate(true);
         map.configureWorld(int(m.terrain.worldSize),world.combatAreaSettings());
-        scores.weights=PlayerScoreWeights::load(files,2);
+        scores.weights=PlayerScoreWeights::load(files,m.conquest.settings.captureTheFlag?1:2);
         world.playerDamageFeedback=[this](int id,const DamageHudEvent& e){
             if(id==world.playerState().id)bindDamageHudEvent(damageValues,e);
         };
@@ -139,7 +140,10 @@ struct GameUI {
             if(b.selectedKit>=0){
                 if(m.kits.hasKit(p.team,b.selectedKit)&&kit.select(b))spawn.selectedKit=m.kit=kit.selectedKit;
             }else if(b.selectedTeam>=0){
-                if(spawn.requestTeam(b.selectedTeam,p.team))world.changeTeam(*m.soldier,b.selectedTeam);
+                // Team-specific menus may expose different extra slots.
+                if(m.kits.teams.count(b.selectedTeam)&&spawn.requestTeam(b.selectedTeam,p.team)&&
+                   world.changeTeam(*m.soldier,b.selectedTeam)&&!m.kits.hasKit(b.selectedTeam,m.kit))
+                    spawn.selectedKit=kit.selectedKit=m.kit=m.kits.teams.at(b.selectedTeam).begin()->first;
             }else if(b.action=="Kit/CloseSpawnInterface")spawn.close();
             else if(b.action=="Kit/DoneSpawnInterface"){
                 if(auto group=spawn.confirm(p.alive))world.chooseSpawnGroup(*group);
@@ -236,11 +240,49 @@ struct GameUI {
         out.map(paintGameplayMap(icons,picture.withConquest(*world.conquestState()),map,state,local,spawn.visible,
             deploymentGroups,spawn.chosenGroup,markers,scouts,people,radar));
     }
+    int preparedTeam=-1,preparedKit=-1;
+    std::vector<std::string> pendingHudImages;
+    void warmKitHud(Painter& out,int team){
+        if(team!=preparedTeam||m.kit!=preparedKit){
+            preparedTeam=team;preparedKit=m.kit;pendingHudImages.clear();
+            if(!m.kits.hasKit(team,m.kit))return;
+            const auto& selection=m.kits.teams.at(team).at(m.kit);
+            auto def=m.inventory.kits.find(canonical(selection.objectTemplate));
+            if(def==m.inventory.kits.end())return;
+            // The pickup sequence finishes by enabling slot 3. Use only
+            // declared images. Random variants resolve normally at spawn.
+            const auto& kit=def->second;
+            for(size_t n=std::min<size_t>(10,kit.weaponIcons.size());n>0;--n)
+                pendingHudImages.push_back(kit.weaponIcons[n-1]);
+            auto it=kit.items.find(3);
+            if(it!=kit.items.end()&&!kit.weaponVariants.count(3)){
+                auto item=m.inventory.items.find(it->second);
+                if(item!=m.inventory.items.end()){
+                    const auto& zoom=item->second.zoom;
+                    ScopeHudView sight;
+                    sight.showCrossHair=true;sight.sniperSight=zoom.sniperSight;
+                    sight.sightIcon=zoom.sightIcon;sight.scopeIcon=zoom.scopeIcon;
+                    auto mask=hud.paintScope(sight);
+                    for(const auto& d:mask.draws)if(d.kind==SpawnMenuDraw::Kind::Texture)
+                        pendingHudImages.push_back(d.texture);
+                    const auto reticle=MountedCrosshairDefinition::fromProperties(item->second.properties);
+                    if(auto icon=cross.paintMounted(reticle,CrosshairState{},0))
+                        pendingHudImages.push_back(icon->texture);
+                }
+            }
+        }
+        // Spread optional uploads across waiting frames. Never postpone spawn.
+        if(!pendingHudImages.empty()){
+            out.warmHudImage(pendingHudImages.back());
+            pendingHudImages.pop_back();
+        }
+    }
     void paint(Painter& out){
         FrameWorkers::Scope decode(m.workers);
         out.begin(m.assets,m.terrain.prefix);
         const auto& p=world.playerState();
         auto& round=*world.conquestState();
+        if(!p.alive&&round.playing())warmKitHud(out,p.team);
         map.compactRightOffset=out.ui.rightGutter();
         GameplayMapPlayer local;local.hasControlObject=true;local.alive=p.alive;local.team=p.team;local.onFoot=!world.driving();
         local.pose=world.controlledObjectWorld(*m.soldier);
@@ -255,6 +297,7 @@ struct GameUI {
         auto supply=world.supplyHud();v.nearHealing=supply.heal;v.nearAmmunition=supply.ammo;v.nearRepair=supply.repair;
         v.recovery=world.soldierRecoveryHud();
         ConquestPlayer capture{p.id,p.team,p.alive,local.pose.columns[3].xyz};
+        v.carriedFlag=round.flagCarriedBy(p.id);
         v.nearCapturableFlag=conquestNearbyCapturableFlag(round,&capture);
         if(auto a=m.soldier->obstacleArmor()){v.soldierHitPoints=a->hitpoints;v.soldierMaxHitPoints=a->maxHitpoints;}
         MountedCrosshairDefinition reticle;float deviation=0;int mode=0;
@@ -309,7 +352,7 @@ struct GameUI {
             mark.numbers["CrossHair/ShowCrossHair"]=!v.occupied||mode==0||mode==3;
             mark.numbers["Submarine/ShowPeriscope"]=field.sub.periscope;
             const char* colors[]={"CrossHair/CrossHairRed","CrossHair/CrossHairGreen","CrossHair/CrossHairBlue"};
-            for(int i=0;i<3;i++)mark.numbers[colors[i]]=cross.rgba[i]*cross.colorDivisor;
+            for(int i=0;i<3;i++)mark.numbers[colors[i]]=cross.colorValues[i];
             mark.numbers["CrossHair/CrossHairAlpha"]=cross.rgba[3];
             out.paint(hit.paint(mark));
         }

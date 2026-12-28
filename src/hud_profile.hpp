@@ -9,6 +9,7 @@
 namespace bf {
 class JeepLiveWorld;
 class SoldierPlayerOwner;
+struct LevelSoldierRoster;
 struct KitClassParticipant {int playerId=0,team=0,kitClass=0;bool hasPrimarySoldier=false;};
 std::array<int,5> originalKitClassCounts(int localId,int team,const std::vector<KitClassParticipant>&);
 std::array<int,5> originalKitClassCounts(const SoldierPlayerOwner&,const std::vector<const SoldierPlayerOwner*>&);
@@ -24,7 +25,7 @@ struct MenuSoldierIcons {
 struct KitMenuProfile {
     std::map<int,std::map<int,MenuKit>> teams; // Original team/index kit bindings; no fixed class count.
     std::map<int,MenuSoldierIcons> soldiers;
-    static KitMenuProfile load(Vfs&,const std::string& levelPrefix);
+    static KitMenuProfile load(Vfs&,const std::string& levelPrefix,std::shared_ptr<const LevelSoldierRoster> roster={});
     bool hasKit(int team,int index) const;
     void bind(SpawnMenuView&,int selectedKit,const std::array<int,5>& liveClassCounts={}) const;
     std::vector<std::string> textures() const;
@@ -69,7 +70,7 @@ struct ScopeHudView {
 void bindScopeHud(SpawnMenuView&,const ScopeHudView&);
 struct HudView {
     bool alive=false,occupied=false,spawnMenu=false,spawnPanelReady=true;
-    int team=2,kit=1;
+    int team=2,kit=1,carriedFlag=0;
     unsigned pose=0;
     float soldierHitPoints=0,soldierMaxHitPoints=0;
     float vehicleHitPoints=0,vehicleMaxHitPoints=0,vehicleCriticalDamage=0;

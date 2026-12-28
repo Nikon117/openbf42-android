@@ -430,7 +430,7 @@ void ModOverlay::mount(const GameModActivation& active,Vfs& files,const std::str
             break;
         }
         const auto minimap=level+"/textures/ingamemap.dds";
-        if(!files.contains(minimap)){
+        if(!files.contains(minimap)&&!files.contains(level+"/textures/ingamemap.tga")){
             // Supply a north-up overview from the actual terrain textures
             // when an editor export omitted its minimap.
             auto terrain=Terrain::load(files,level.substr(level.rfind('/')+1));

@@ -1,6 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "render.hpp"
+#include "front_movie.hpp"
+#include "mod_media.hpp"
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <limits>
+#include <thread>
 #include <unordered_set>
+#include <string_view>
 #include <unistd.h>
 #include "quad_indices.hpp"
 #include "attachment_visual.hpp"
@@ -65,6 +74,7 @@ static const char* vs=R"(
 #define INPUT in
 #define VARY out
 uniform mat4 uModels[48];
+uniform highp ivec2 uPoseRange;
 #else
 #define INPUT attribute
 #define VARY varying
@@ -78,16 +88,21 @@ uniform mat4 uView,uProj;
 uniform vec3 uRight,uUp,uSun;
 uniform vec2 uFog;
 uniform vec4 uMode;
-uniform vec4 uCloudUV;
+uniform vec4 uCloudUV,uLightRect;
+VARY highp vec3 lightUV;
 VARY highp vec2 uv;
 VARY mediump float light,visibility;
 void main(){
 #if __VERSION__ >= 300
-    mat4 uModel=uModels[gl_InstanceID];
+    int pose=gl_InstanceID;
+    if(uPoseRange.y>0)pose=(gl_VertexID-uPoseRange.x)/uPoseRange.y;
+    mat4 uModel=uModels[pose];
 #endif
     tint=aColor;
     vec4 point=uModel*vec4(aPos,1.);
-    point.xyz+=aOffset.x*uRight+aOffset.y*uUp;
+    // StandardMesh UV2 and TreeMesh billboard offsets are mutually exclusive.
+    if(uLightRect.w<0.)point.xyz+=aOffset.x*uRight+aOffset.y*uUp;
+    lightUV=vec3(uLightRect.xy+aOffset*uLightRect.zw,uLightRect.w);
     vec4 p=uView*point;
     // Distance fades cover open doors/windows only from a distance. The
     // StandardMesh parameter is the inverse squared end distance.
@@ -112,7 +127,7 @@ void main(){
     // Unlit, large additive billboards carry terrain clearance in the
     // otherwise unused normal attribute and lighting interpolator.
     light=uMode.x==10.?aNormal.x:mix(1.,.67+.42*max(0.,cosine),uMode.y);
-    if(uMode.x==2.){visibility=1.;light=1.;}
+    if(uMode.x==2.)visibility=1.;
     // Explicit distant billboards stay behind opaque world geometry and
     // preserve their projected centre, size and depth testing against terrain.
     if(uMode.x==6.){gl_Position.z=min(gl_Position.z,gl_Position.w*.999999);visibility=1.;}
@@ -142,7 +157,8 @@ layout(location=0) out vec4 color;
 VARY lowp vec4 tint;
 VARY highp vec2 uv;
 VARY mediump float light,visibility;
-uniform sampler2D uDiffuse,uDetail;
+VARY highp vec3 lightUV;
+uniform sampler2D uDiffuse,uDetail,uObjectLightmaps;
 uniform vec4 uMode;
 uniform vec3 uFogColor,uWater;
 uniform float uTime;
@@ -152,7 +168,8 @@ void main(){
     if(uMode.x==10.){
         vec2 edge=min(uv,1.-uv);
         c.a*=smoothstep(0.,1.,light)*smoothstep(0.,.0625,min(edge.x,edge.y));
-    }else c.rgb*=light;
+    }else if(lightUV.z>0.)c.rgb*=SAMPLE(uObjectLightmaps,lightUV.xy).rgb*2.;
+    else c.rgb*=light;
     if(uMode.x==1.){
         vec3 detail=SAMPLE(uDetail,uv*uMode.w).rgb;
         c.rgb*=mix(vec3(1.),detail*2.,.78);
@@ -198,12 +215,114 @@ static GLuint pixels(Image img,bool tile,int limit){
     glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,pot&&tile?GL_REPEAT:GL_CLAMP_TO_EDGE);
     return id;
 }
+// One worker per scene with movie materials. Only visible textures request
+// frames, with at most one pending decode per file. GL stays on its owner.
+struct Renderer::VideoTextures {
+    struct Clip {
+        FrontMovie decoder;
+        bool visible=false;
+        double age=0,interval=0,next=0,request=0;
+        std::atomic<bool> busy{false};
+        const Image* ready=nullptr;
+        bool warned=false;
+    };
+    std::unordered_map<GLuint,Clip> clips;
+    std::mutex mutex;
+    std::condition_variable wake;
+    bool stopping=false;
+    std::deque<Clip*> jobs;
+    std::thread worker;
+
+    ~VideoTextures(){
+        {std::lock_guard lock(mutex);stopping=true;}
+        wake.notify_one();
+        if(worker.joinable())worker.join();
+    }
+    void run(){
+        for(;;){
+            Clip* clip;
+            {
+                std::unique_lock lock(mutex);
+                wake.wait(lock,[&]{return stopping||!jobs.empty();});
+                if(stopping)return;
+                clip=jobs.front();jobs.pop_front();
+            }
+            clip->ready=clip->decoder.frame(clip->request);
+            clip->busy.store(false,std::memory_order_release);
+        }
+    }
+    GLuint open(const Vfs& assets,const std::string& name){
+        const auto& roots=assets.originalSearchRoots();
+        demand(!roots.empty(),"Video texture has no mounted media folder");
+        std::filesystem::path path;
+        for(const auto& root:roots){
+            path=checkedModMedia(roots.front(),gameModFile(root,name));
+            if(!path.empty())break;
+        }
+        demand(!path.empty(),"Video texture is outside the mounted mod folders");
+        GLuint id=0;glGenTextures(1,&id);
+        demand(id!=0,"No texture handle for Bink material");
+        auto& clip=clips[id];
+        try{
+            if(!clip.decoder.open(path))throw std::runtime_error(clip.decoder.lastError());
+            const auto* img=clip.decoder.frame(0);
+            if(!img)throw std::runtime_error(clip.decoder.lastError());
+            GLint maximum=0;glGetIntegerv(GL_MAX_TEXTURE_SIZE,&maximum);
+            demand(img->width<=unsigned(maximum)&&img->height<=unsigned(maximum),"Video texture exceeds device size");
+            glBindTexture(GL_TEXTURE_2D,id);
+            glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,img->width,img->height,0,GL_RGBA,GL_UNSIGNED_BYTE,img->rgba.data());
+            glGenerateMipmap(GL_TEXTURE_2D);
+            glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR_MIPMAP_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_REPEAT);
+            glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_REPEAT);
+            clip.interval=clip.next=clip.decoder.frameInterval();
+            if(!worker.joinable())worker=std::thread([this]{run();});
+            LOGI("Video texture %s %u x %u",name.c_str(),img->width,img->height);
+            return id;
+        }catch(...){clips.erase(id);glDeleteTextures(1,&id);throw;}
+    }
+    void advance(double dt){
+        for(auto& [id,clip]:clips){
+            if(!std::exchange(clip.visible,false)||clip.warned)continue;
+            clip.age+=dt;
+            if(clip.busy.load(std::memory_order_acquire))continue;
+            if(const auto* img=std::exchange(clip.ready,nullptr)){
+                glBindTexture(GL_TEXTURE_2D,id);
+                glTexSubImage2D(GL_TEXTURE_2D,0,0,0,img->width,img->height,GL_RGBA,GL_UNSIGNED_BYTE,img->rgba.data());
+                glGenerateMipmap(GL_TEXTURE_2D);
+            }
+            if(!clip.decoder.lastError().empty()){
+                LOGI("Video texture playback: %s",clip.decoder.lastError().c_str());
+                clip.warned=true;continue;
+            }
+            if(clip.age<clip.next)continue;
+            clip.next=(std::floor(clip.age/clip.interval)+1)*clip.interval;
+            clip.request=clip.age;
+            clip.busy.store(true,std::memory_order_relaxed);
+            {std::lock_guard lock(mutex);jobs.push_back(&clip);}
+            wake.notify_one();
+        }
+    }
+};
+Renderer::~Renderer()=default;
+void Renderer::bindMaterialTexture(GLuint texture){
+    glBindTexture(GL_TEXTURE_2D,texture);lastTex=texture;
+    if(videos)if(auto it=videos->clips.find(texture);it!=videos->clips.end())it->second.visible=true;
+}
 GLuint Renderer::texture(const std::string& name,size_t* budget){
     if(name.empty())return white;
     auto [it,added]=textures.try_emplace(name,white);
     if(added){
         lastTex=0;
         try{
+            if(name.size()>=4&&name.compare(name.size()-4,4,".bik")==0){
+                // Do not open a decoder for a speculative prefetch.
+                if(budget){textures.erase(it);return 0;}
+                if(!videos)videos=std::make_unique<VideoTextures>();
+                it->second=videos->open(m.assets,name);
+                return it->second;
+            }
             FrameWorkers::Scope decode(m.workers);
             auto bytes=m.assets.read(name);
             bool dds=bytes.size()>=4&&bytes[0]=='D'&&bytes[1]=='D'&&bytes[2]=='S';
@@ -319,22 +438,35 @@ void Renderer::bindVehicleArray(GLuint vao){
     // array-buffer binding is shared. Invalidate both software shadows.
     lastV=lastI=0;
 }
-void Renderer::packVertices(const MeshPart& part){
-    stream.resize(part.vertices.size()*10);
-    float* out=stream.data();
+void Renderer::packVertices(const MeshPart& part,size_t base){
+    stream.resize((base+part.vertices.size())*10);
+    float* out=stream.data()+base*10;
+    size_t index=0;
+    const bool uv2=part.lightmapUV.size()==part.vertices.size();
     for(const auto& v:part.vertices){
         const auto p=v.position,n=v.normal;
         out[0]=p.x;out[1]=p.y;out[2]=p.z;
         out[3]=n.x;out[4]=n.y;out[5]=n.z;
         out[6]=v.uv.x;out[7]=v.uv.y;
-        out[8]=v.spriteOffset.x;out[9]=v.spriteOffset.y;
+        const auto secondary=uv2?part.lightmapUV[index]:v.spriteOffset;
+        out[8]=secondary.x;out[9]=secondary.y;++index;
         out+=10;
     }
 }
-Renderer::Batch Renderer::upload(const MeshPart& part,bool dynamic,GLuint tex){
+void Renderer::packIndices(const MeshPart& part,size_t base){
+    const size_t start=base?indices.size():0;
+    indices.resize(start+part.indices.size());
+    for(size_t k=0;k<part.indices.size();++k){
+        const uint32_t i=part.indices[k];
+        demand(base<=65535&&i<=65535-base&&i<part.vertices.size(),"Invalid mobile mesh index");
+        indices[start+k]=uint16_t(base+i);
+    }
+}
+Renderer::Batch Renderer::meshMaterial(const MeshPart& part,GLuint tex){
     Batch b;
     if(part.indices.empty()||part.vertices.empty())return b;
     b.tex=tex?tex:texture(part.texture);
+    b.uv2=part.lightmapUV.size()==part.vertices.size();
     b.lit=part.lighting;
     b.cutoff=part.alphaTest?part.alphaTestRef:-1.f;
     // The transparent StandardMesh pass uses continuous coverage for
@@ -350,13 +482,14 @@ Renderer::Batch Renderer::upload(const MeshPart& part,bool dynamic,GLuint tex){
         for(const auto& v:part.vertices){low=simd_min(low,v.normal);high=simd_max(high,v.normal);}
         b.volume=simd::all(low<V3{-.5f,-.5f,-.5f})&&simd::all(high>V3{.5f,.5f,.5f});
     }
+    b.count=GLsizei(part.indices.size());
+    return b;
+}
+Renderer::Batch Renderer::upload(const MeshPart& part,bool dynamic,GLuint tex){
+    Batch b=meshMaterial(part,tex);
+    if(!b.count)return b;
     packVertices(part);
-    indices.resize(part.indices.size());
-    for(size_t k=0;k<part.indices.size();++k){
-        const uint32_t i=part.indices[k];
-        demand(i<=65535&&i<part.vertices.size(),"Invalid mobile mesh index");
-        indices[k]=uint16_t(i);
-    }
+    packIndices(part);
     if(vehiclePass&&vehicleArrays&&!dynamic)glGenVertexArrays(1,&b.vao);
     bindVehicleArray(b.vao);
     if(dynamic){b.v=streamV;b.i=streamI;}
@@ -373,7 +506,6 @@ Renderer::Batch Renderer::upload(const MeshPart& part,bool dynamic,GLuint tex){
         glVertexAttribPointer(2,2,GL_FLOAT,GL_FALSE,40,(void*)24);
         glVertexAttribPointer(3,2,GL_FLOAT,GL_FALSE,40,(void*)32);
     }
-    b.count=GLsizei(indices.size());
     return b;
 }
 static void matrix(GLint loc,const M4& mat){
@@ -389,11 +521,11 @@ void Renderer::raster(bool cull,bool blend,bool noDepth,bool add){
 void Renderer::flushVehicleRun(){
     auto& r=vehicleRun;
     if(!r.count)return;
-    drawSingle(r.batch,r.poses.front(),0,0,r.poses.data(),r.count);
+    drawSingle(r.batch,r.poses.front(),0,0,noLightRect,r.poses.data(),r.count);
     if(r.count>1){vehicleInstances+=r.count;++vehicleCalls;}
     r.count=0;
 }
-void Renderer::draw(const Batch& b,const M4& pose,int kind,float fadeInverseSquared){
+void Renderer::draw(const Batch& b,const M4& pose,int kind,float fadeInverseSquared,const LightRect& rect){
     if(!b.count)return;
     ++submittedParts;
     // Each private mesh part owns a unique VAO. Never combine separate
@@ -405,14 +537,19 @@ void Renderer::draw(const Batch& b,const M4& pose,int kind,float fadeInverseSqua
         r.poses[r.count++]=pose;return;
     }
     if(r.collecting)flushVehicleRun();
-    drawSingle(b,pose,kind,fadeInverseSquared);
+    drawSingle(b,pose,kind,fadeInverseSquared,rect);
 }
-void Renderer::drawSingle(const Batch& b,const M4& pose,int kind,float fadeInverseSquared,const M4* instances,GLsizei count){
+void Renderer::drawSingle(const Batch& b,const M4& pose,int kind,float fadeInverseSquared,const LightRect& rect,const M4* instances,GLsizei count,
+                          unsigned firstVertex,unsigned poseVertices){
     if(count>1){
         glUniformMatrix4fv(model,count,GL_FALSE,reinterpret_cast<const float*>(instances));
         previousModel=pose;
     }else if(!uniformsValid||std::memcmp(&previousModel,&pose,sizeof(M4))){
         matrix(model,pose);previousModel=pose;
+    }
+    const auto& lightRect=b.uv2?rect:noLightRect;
+    if(previousLightRect!=lightRect){
+        glUniform4fv(lightRectUniform,1,lightRect.data());previousLightRect=lightRect;
     }
     const bool tracer=kind==7||kind==9;
     bool blend=tracer||kind==8||kind==3||kind==12||kind==13||(kind==0&&b.blend);
@@ -428,7 +565,7 @@ void Renderer::drawSingle(const Batch& b,const M4& pose,int kind,float fadeInver
     // A skybox is a background. Its far-plane triangles must not write
     // rounded depths that occlude a second sky mesh at the same distance.
     raster(material&&!b.twoSided&&!tracer,blend,tracer||kind==2||kind==8||(material?!b.depthWrite:blend),tracer?kind==7:(kind==13||b.additive));
-    if(b.tex!=lastTex){glBindTexture(GL_TEXTURE_2D,b.tex);lastTex=b.tex;}
+    if(b.tex!=lastTex)bindMaterialTexture(b.tex);
     const GLuint vao=vehiclePass?b.vao:0;
     bindVehicleArray(vao);
     if(!vao&&b.v!=lastV){
@@ -441,7 +578,11 @@ void Renderer::drawSingle(const Batch& b,const M4& pose,int kind,float fadeInver
     if(!vao&&b.i!=lastI){glBindBuffer(GL_ELEMENT_ARRAY_BUFFER,b.i);lastI=b.i;}
     const auto offset=reinterpret_cast<void*>(uintptr_t(b.start)*(b.wide?4:2));
     const GLenum type=b.wide?GL_UNSIGNED_INT:GL_UNSIGNED_SHORT;
-    if(count>1)glDrawElementsInstanced(GL_TRIANGLES,b.count,type,offset,count);
+    if(poseVertices){
+        glUniform2i(poseRange,GLint(firstVertex),GLint(poseVertices));
+        glDrawElements(GL_TRIANGLES,b.count,type,offset);
+        glUniform2i(poseRange,0,0);
+    }else if(count>1)glDrawElementsInstanced(GL_TRIANGLES,b.count,type,offset,count);
     else glDrawElements(GL_TRIANGLES,b.count,type,offset);
 }
 // All bodies in this pass use the same camera. Stream the deformed parts in
@@ -607,11 +748,12 @@ void Renderer::buildGround(){
         }
     }
     if(t.waterLevel>*std::min_element(t.heights.begin(),t.heights.end())){
-        auto script=m.assets.text(t.prefix+"/init.con");
+        const auto& script=m.levelRender.waterScript;
         // Some dry or frozen levels define a physical water plane below
         // the ground without creating a rendered surface.
-        if(canonical(script).find("water.texlayer1")==std::string::npos)return;
+        if(script.empty())return;
         water=WaterAppearance::load(script);
+        if(water.layer1.empty())return;
         water.resolveTextures(m.assets,t.prefix);
         MeshPart p;p.lighting=false;
         for(float z:{-1.f,2.f})for(float x:{-1.f,2.f}){
@@ -656,11 +798,15 @@ Renderer::Renderer(Match& state,const Progress& progress):m(state){
     if(!instanceMatrices)program=link(false);
     glUseProgram(program);
     auto loc=[&](auto name){return glGetUniformLocation(program,name);};
+    if(instanceMatrices)poseRange=loc("uPoseRange");
     model=loc(instanceMatrices?"uModels[0]":"uModel");view=loc("uView");projection=loc("uProj");mode=loc("uMode");
     fogRange=loc("uFog");fogColor=loc("uFogColor");light=loc("uSun");
     right=loc("uRight");up=loc("uUp");clock=loc("uTime");waterTint=loc("uWater");
     cloudUV=loc("uCloudUV");
     glUniform1i(loc("uDiffuse"),0);glUniform1i(loc("uDetail"),1);
+    glUniform1i(loc("uObjectLightmaps"),3);
+    lightRectUniform=loc("uLightRect");
+    glUniform4fv(lightRectUniform,1,noLightRect.data());
     glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
     glDisableVertexAttribArray(4);
     glVertexAttrib4f(4,1,1,1,1);
@@ -669,8 +815,8 @@ Renderer::Renderer(Match& state,const Progress& progress):m(state){
     glActiveTexture(GL_TEXTURE0);
     white=pixels({1,1,{255,255,255,255}},false,1);
     auto& t=m.terrain;
-    fog=WorldFog::load(m.assets.text(t.prefix+"/init.con"));
-    lighting=StandardMeshLighting::load(m.assets,t.prefix);
+    fog=m.levelRender.fog;
+    lighting=m.levelRender.lighting;
     sky=SkyAppearance::load(m.assets,t.prefix);
     buildGround();
     if(vehicleArrays)openActors();
@@ -702,6 +848,9 @@ Renderer::Renderer(Match& state,const Progress& progress):m(state){
     progress(8);
     for(auto& point:m.conquest.points)
         flags.push_back(std::make_unique<ConquestFlagModel>(m.assets,m.vehicles,point.name,m.animations.definitions));
+    for(const auto& d:m.conquest.bases)captureModels.push_back({
+        std::make_unique<ConquestFlagModel>(m.assets,m.vehicles,d.base,m.animations.definitions),
+        std::make_unique<ConquestFlagModel>(m.assets,m.vehicles,d.flag,m.animations.definitions)});
     glActiveTexture(GL_TEXTURE1);glBindTexture(GL_TEXTURE_2D,detail);glActiveTexture(GL_TEXTURE0);
     glEnable(GL_DEPTH_TEST);glDepthFunc(GL_LEQUAL);
     vec(light,simd_normalize(lighting.sunDirection));
@@ -907,7 +1056,7 @@ void Renderer::buildVehiclePlan(VehiclePlan& plan,size_t id){
     const auto& model=w.modelDefinition(id);
     const auto& index=w.dynamics(id).graph.modelIndex;
     const auto* rig=id<m.rigs.size()&&m.rigs[id].model==&model?&m.rigs[id]:nullptr;
-    plan.source=&model;plan.rig=rig?rig->model:nullptr;
+    plan.source=&model;plan.rig=rig?rig->model:nullptr;plan.firstTick=w.frames();
     // Only resolve immutable branches here. The actual transforms, live
     // flags, animations, occupancy, damage and selected LOD stay per frame.
     for(size_t n=0;n<model.nodes.size();++n){
@@ -1084,6 +1233,38 @@ void Renderer::prepareExterior(size_t i){
     plan.prepared=true;
 }
 
+const Mesh* Renderer::scriptPose(unsigned channel,uint64_t owner,const void* source,
+        const Mesh& base,const std::string& skin,const ScriptedBundlePlayer::Properties* binding,
+        uint32_t activation,std::optional<uint32_t> age,SceneryAnimation* group,size_t placement){
+    if(!binding)return nullptr;
+    auto& slot=group&&placement<group->prepared.size()?group->prepared[placement]:
+        scripted[{channel,owner,source}];
+    const bool restart=slot.lastFrame&&slot.lastFrame+1<visualFrame;
+    const bool start=!slot.lastFrame||restart||slot.activation!=activation;
+    slot.lastFrame=visualFrame;
+    try{
+        if(start){
+            slot.firstTick=m.world->frames();slot.activation=activation;
+            const auto seed=uint32_t(owner^activation);
+            auto create=[&]{return std::make_unique<ScriptedBundlePlayer>(
+                m.assets,m.animations.definitions,base,skin,*binding,seed);};
+            if(slot.player&&group){
+                if(restart)slot.player->restart(*group->prototype);
+            }else if(group&&group->instances>1){
+                // Share only the decoded binding and clip cache. Every placement
+                // has its own skeleton, vertices, transition clock and RNG.
+                if(!group->prototype)group->prototype=create();
+                slot.player=std::make_unique<ScriptedBundlePlayer>(*group->prototype,seed);
+            }else slot.player=create();
+        }
+        if(slot.player)return &slot.player->sample(age.value_or(m.world->frames()-slot.firstTick));
+    }catch(const std::bad_alloc&){throw;}
+    catch(const std::exception& e){
+        LOGI("Template animation %s: %s",skin.c_str(),e.what());
+        slot.player.reset();
+    }
+    return nullptr;
+}
 void Renderer::vehicles(int height){
     auto& w=*m.world;
     vehiclePass=true;engineOrigins.clear();vehicleLayers.clear();
@@ -1120,6 +1301,19 @@ void Renderer::vehicles(int height){
             ownParts.push_back({geo,pose,scale,cabin!=nullptr,foliage,false,node});return;
         }
         drawRigid(*geo,pose,scale,pass,item?item->bounds:nullptr);
+    };
+    auto drawAnimated=[&](const std::vector<VehicleNode>& nodes,size_t n,const M4& pose,
+                          unsigned channel,uint64_t owner,uint32_t activation,std::optional<uint32_t> age,int pass=0){
+        const auto& node=nodes[n];
+        if(node.animatedSkin.empty())return false;
+        const auto* base=findVehicleMesh(node.mesh);
+        if(!base)return false;
+        const auto* geo=scriptPose(channel,owner,&node,*base,node.animatedSkin,
+            ScriptedBundlePlayer::binding(nodes,n),activation,age);
+        if(!geo)return false;
+        if(ownView)ownParts.push_back({geo,pose,node.meshScale,false,false,true,SIZE_MAX});
+        else mesh(*geo,pose,node.meshScale,true,pass);
+        return true;
     };
     const auto driven=w.drivenModel();
     const auto occupiedNode=w.occupiedControlNode().value_or(SIZE_MAX);
@@ -1195,7 +1389,8 @@ void Renderer::vehicles(int height){
                     auto& cache=plan.belts[part.belt];
                     prepareBelt(cache);
                     mesh(cache.source->mesh,visible.pose,scale,true,0,&cache.parts);
-                }else mesh(*part.mesh,visible.pose,scale);
+                }else if(!drawAnimated(v.nodes,part.index,visible.pose,1,i,plan.firstTick,w.frames()-plan.firstTick))
+                    mesh(*part.mesh,visible.pose,scale);
             }
         }else for(const auto& part:plan.nodes){
             const size_t n=part.index;
@@ -1232,7 +1427,9 @@ void Renderer::vehicles(int height){
                 // can be composed directly from their common camera ancestor.
                 const bool rigid=own&&node.type!="spring"&&!(flags&ObjectNode::absoluteMode)&&
                     !(i<m.rigs.size()&&n<m.rigs[i].lift.size()&&m.rigs[i].lift[n]>0);
-                drawNode(node.mesh,m.vehicleVisualWorld(i,n),node.meshScale,0,nullptr,rigid?n:SIZE_MAX,&part);
+                const auto pose=m.vehicleVisualWorld(i,n);
+                if(!drawAnimated(v.nodes,n,pose,1,i,plan.firstTick,w.frames()-plan.firstTick))
+                    drawNode(node.mesh,pose,node.meshScale,0,nullptr,rigid?n:SIZE_MAX,&part);
             }
         }
         for(auto& a:v.distanceRender){
@@ -1253,7 +1450,9 @@ void Renderer::vehicles(int height){
                 for(auto& extra:node.seatedParts)drawCabin(extra.mesh,a.lodNode,extra.relative,extra.scale,instrument);
             }else{
                 auto parent=w.modelWorld(i,a.lodNode);
-                drawNode(node.mesh,parent*node.relative,node.meshScale);
+                const auto pose=parent*node.relative;
+                if(!drawAnimated(a.levels,n,pose,1,i,plan.firstTick,w.frames()-plan.firstTick))
+                    drawNode(node.mesh,pose,node.meshScale);
                 for(auto& extra:node.seatedParts)drawNode(extra.mesh,parent*extra.relative,extra.scale);
             }
         }
@@ -1271,7 +1470,8 @@ void Renderer::vehicles(int height){
                 if(nodes[j].type=="effectbundle")for(const auto& effect:m.engineEffects)
                     if(effect.running&&effect.model==i&&effect.visual==e&&effect.level==state.selected&&effect.node==j)
                         engineOrigins[effect.owner]=poses.at(j).columns[3].xyz;
-                drawNode(nodes[j].mesh,poses.at(j),nodes[j].meshScale);
+                if(!drawAnimated(nodes,j,poses.at(j),1,i,plan.firstTick,std::nullopt))
+                    drawNode(nodes[j].mesh,poses.at(j),nodes[j].meshScale);
             }
         }
         for(auto& a:v.destroyedRender)if(w.modelDestroyed(i,a.armorNode)){
@@ -1279,7 +1479,8 @@ void Renderer::vehicles(int height){
             for(auto& node:a.nodes){
                 auto parent=node.parent<0?w.modelWorld(i,a.lodNode):poses.at(node.parent);
                 poses.push_back(parent*node.relative);
-                if(node.initiallyVisible())drawNode(node.mesh,poses.back(),node.meshScale);
+                if(node.initiallyVisible()&&!drawAnimated(a.nodes,poses.size()-1,poses.back(),2,i,plan.firstTick,std::nullopt))
+                    drawNode(node.mesh,poses.back(),node.meshScale);
             }
         }
         if(own){
@@ -1327,8 +1528,14 @@ void Renderer::vehicles(int height){
                 root.columns[0]*=factor;root.columns[1]*=factor;
             }
             const auto* trail=m.tracers.material(s.projectile);
-            for(const auto& node:it->second.model.nodes)
-                drawNode(node.mesh,root*node.model,node.meshScale,trail&&node.parent<0?(trail->additive?7:9):0);
+            const auto& model=s.variant?*s.variant:it->second.model;
+            for(size_t n=0;n<model.nodes.size();++n){
+                const auto& node=model.nodes[n];
+                const auto pose=root*s.localPose(n,model);
+                const int pass=trail&&node.parent<0?(trail->additive?7:9):0;
+                if(!drawAnimated(model.nodes,n,pose,3,owner,s.activation,s.ageTicks,pass))
+                    drawNode(node.mesh,pose,node.meshScale,pass);
+            }
         }
     };
     shots(w.projectileVisuals(),false);
@@ -1361,6 +1568,17 @@ void Renderer::occupant(SoldierPreview& actor,const SoldierBodyVisualModel& body
     if(actor.removed()||(actor.state().object.flags&1))return;
     auto root=actor.state().object.worldTransform();
     if(!local&&!visible(root.columns[3].xyz,4))return;
+    for(const auto& p:body.rigidParts){
+        if(!soldierVisualPartVisible(p.definition,false,actor.seated(),0))continue;
+        auto pose=root;
+        if(!p.definition.boundBone.empty()){
+            auto& sk=body.body.skeleton();
+            auto index=sk.find(p.definition.boundBone);
+            if(index>=0)pose=originalMatrixMultiply(pose,sk.world.at(size_t(index)));
+        }
+        pose=originalMatrixMultiply(pose,p.definition.relative);
+        if(local||!queueActor(*p.mesh,pose,p.definition.scale))mesh(*p.mesh,pose,p.definition.scale);
+    }
     for(const auto& p:body.parts){
         if(!soldierVisualPartVisible(p.definition,false,actor.seated(),0))continue;
         if(!local&&queueActor(p.geometry.mesh,root,p.definition.scale,&p.geometry,&body.body.skeleton()))continue;
@@ -1409,16 +1627,13 @@ void Renderer::occupant(SoldierPreview& actor,const SoldierBodyVisualModel& body
     }
     for(auto& [n,geo]:weapon->geometry){
         if(!weapon->nodeVisible(n,root,eye,m.fov))continue;
-        // Static parts can use the shared GPU geometry. Variant geometry
-        // belongs to the visual instance and may change on item replacement.
+        // The item and all its variants have stable mesh indices. A different
+        // actor can select another branch without rewriting queued geometry.
         auto ref=it->second->geometry.find(n);
         const auto& def=weapon->definition.nodes[n];
-        bool shared=ref!=it->second->geometry.end()&&it->second->definition.nodes[n].mesh==def.mesh;
+        const bool shared=ref!=it->second->geometry.end()&&it->second->definition.nodes[n].mesh==def.mesh;
         const auto world=root*weapon->transforms[n];
-        const auto& variants=weapon->childVariantMeshes();
-        auto variant=variants.find(def.mesh);
-        if(!local&&variant!=variants.end()&&queueActor(variant->second,world,def.scale))continue;
-        if(!local&&shared&&variant==variants.end()&&queueActor(ref->second,world,def.scale))continue;
+        if(!local&&shared&&queueActor(ref->second,world,def.scale))continue;
         mesh(shared?ref->second:geo,world,def.scale,!shared);
     }
     attachments(held->firearms(),root*weapon->root(),local?1:2);
@@ -1468,6 +1683,46 @@ void Renderer::fillEngineStreams(std::vector<ParticleSprite>& sprites){
     if(sprites.size()!=emitted)std::stable_sort(sprites.begin(),sprites.end(),
         [](const auto& a,const auto& b){return a.viewDepth>b.viewDepth;});
 }
+float Renderer::muzzleScale(const ParticleMeshVisual& v,const GeometryBounds& bounds,float lensScale){
+    // A flat flash drawn before the hands can disappear inside a recessed
+    // barrel. Only limit the reduction for a centred disc on a held weapon.
+    if(bounds.minimum.z!=bounds.maximum.z)return lensScale;
+    auto* weapon=m.selected();
+    if(!weapon)return lensScale;
+    const auto span=(bounds.maximum-bounds.minimum)*v.scale;
+    const float radius=.5f*std::min(float(span.x),float(span.y));
+    if(!(radius>0))return lensScale;
+    const auto root=m.soldier->state().object.worldTransform();
+    for(auto& [node,mesh]:weapon->geometry){
+        const auto scale=weapon->definition.nodes[node].scale;
+        const auto inverse=originalRigidInverse(root*weapon->transforms[node]);
+        const auto point=originalTransformPoint(inverse,v.world.columns[3].xyz);
+        const auto a=mesh.bounds.minimum*scale,b=mesh.bounds.maximum*scale;
+        const auto axis=originalTransformDirection(inverse,v.world.columns[2].xyz);
+        const auto inside=[&](V3 p){return simd::all(p>=simd_min(a,b))&&simd::all(p<=simd_max(a,b));};
+        // A sight or sliding bolt near the tip is not a recessed muzzle.
+        // Require the mesh to enclose the origin and a full radius ahead.
+        if(!inside(point)||!inside(point+axis*(radius*lensScale))||
+           !weapon->nodeVisible(node,root,eye,m.fov))continue;
+        auto& profile=muzzleProfile;
+        // World-to-model conversion varies slightly with map coordinates.
+        // Reuse the profile during recoil, but refit for a different barrel.
+        if(profile.mesh!=&mesh||simd_length_squared(point-profile.point)>1e-6f||
+           simd_length_squared(axis-profile.axis)>1e-6f){
+            float extent2=0;
+            for(const auto& part:mesh.parts)for(const auto& vertex:part.vertices){
+                const auto delta=vertex.position*scale-point;
+                const float depth=simd::dot(delta,axis);
+                if(depth<0)continue;
+                const auto radial=delta-axis*depth;
+                extent2=std::max(extent2,simd::dot(radial,radial));
+            }
+            profile={&mesh,point,axis,std::sqrt(extent2)};
+        }
+        return std::clamp(profile.radius/radius,lensScale,1.f);
+    }
+    return lensScale;
+}
 void Renderer::particlePass(float aspect,int viewportHeight){
     distantSprites=0;
     if(!m.particles)return;
@@ -1475,23 +1730,35 @@ void Renderer::particlePass(float aspect,int viewportHeight){
         m.world->refreshWeaponVisualPoses();
         m.refreshBotEffects();
     }
+    // Effects may be pinned at the far plane by the shader. Reject only
+    // complete footprints outside the screen, after all presentation updates.
+    ViewVolume effectVolume;
+    effectVolume.set(camera,tanX,tanY,std::numeric_limits<float>::max());
     particleMeshPass=true;
     for(auto& v:m.particles->meshes()){
         if(!v.alpha)continue;
         auto it=m.particleData.meshes.find(v.mesh);
         if(it==m.particleData.meshes.end())continue;
+        if(v.firstPersonFov<=0){
+            const auto& box=geometryBoxes.try_emplace(&it->second,it->second).first->second;
+            if(!effectVolume.intersects(box,v.world,v.scale))continue;
+        }
         if(v.firstPersonFov>0)matrix(projection,projectionMatrix(aspect,v.firstPersonFov,.05f,far+120));
         auto transform=v.world;
         auto material=m.particleData.meshMaterials.find(v.mesh);
-        // Keep the attachment centre in hand space. Match the angular size
-        // of emissive geometry to the world lens instead of magnifying it
-        // with the much narrower first-person viewmodel lens.
+        // Match emissive geometry to the world lens about the effect root.
+        // A child emitter can offset a mesh with an off-centre origin. Its
+        // offset and vertices must scale together to stay on the muzzle.
         float size=1;
         if(v.firstPersonFov>0&&material!=m.particleData.meshMaterials.end()&&
            std::any_of(material->second.begin(),material->second.end(),[](auto p){return p.additive;}))
             size=std::min(1.f,std::tan(v.firstPersonFov*.5f)/tanY);
+        if(size<1.f&&v.attachmentOffset){
+            if(simd::all(*v.attachmentOffset==V3{}))size=muzzleScale(v,it->second.bounds,size);
+            else transform.columns[3].xyz+=*v.attachmentOffset*(size-1.f);
+        }
         for(unsigned a=0;a<3;++a)transform.columns[a]*=v.scale[a]*size;
-        glVertexAttrib4f(4,1,1,1,float(v.alpha)/255.f);
+        glVertexAttrib4f(4,1+v.ambient.x,1+v.ambient.y,1+v.ambient.z,float(v.alpha)/255.f);
         for(size_t i=0;i<it->second.parts.size();++i){
             auto& part=it->second.parts[i];if(part.indices.empty())continue;
             auto [found,added]=cached.try_emplace(&part);
@@ -1516,12 +1783,21 @@ void Renderer::particlePass(float aspect,int viewportHeight){
     auto sprites=m.particles->sprites(camera);
     fillEngineStreams(sprites);
     m.world->appendImportedBlastSprites(sprites,camera);
+    m.weather.append(sprites,camera,tanX,tanY,viewportHeight);
     if(sprites.empty())return;
-    struct Run {GLuint id;GLenum src,dst;GLint first,count;bool distant,soft;};
+    struct Run {GLuint id;GLenum src,dst;GLint first,count;bool distant,soft;float cutoff;};
     constexpr int spriteStride=12;
     std::vector<Run> runs;
     stream.clear();
+    const float axisScale=std::max(simd_length(camera.columns[0].xyz),simd_length(camera.columns[1].xyz));
     for(auto& s:sprites){
+        // The four corners can be asymmetric or rotated. Leave distant
+        // sprites to their own range and minimum-screen-size rule below.
+        if(s.distantRange<=0){
+            float extent=0;
+            for(const auto& v:s.offsets)extent=std::max(extent,std::abs(v.x)+std::abs(v.y));
+            if(!effectVolume.intersects(s.center,extent*axisScale))continue;
+        }
         auto key="sprite:"+s.texture;
         auto [it,added]=textures.try_emplace(key,0);
         if(added){
@@ -1529,7 +1805,9 @@ void Renderer::particlePass(float aspect,int viewportHeight){
             if(src!=m.particleData.textures.end())it->second=pixels(src->second,false,512);
         }
         if(!it->second)continue;
-        GLenum src=s.inverseSourceAlpha?GL_ONE_MINUS_SRC_ALPHA:GL_SRC_ALPHA;
+        GLenum src=s.sourceBlend==ParticleSprite::SourceBlend::One?GL_ONE:
+            s.sourceBlend==ParticleSprite::SourceBlend::Color?GL_SRC_COLOR:
+            s.inverseSourceAlpha?GL_ONE_MINUS_SRC_ALPHA:GL_SRC_ALPHA;
         GLenum dst=s.additive?GL_ONE:s.destinationAlpha?GL_DST_ALPHA:GL_ONE_MINUS_SRC_ALPHA;
         const bool distant=s.distantRange>0;
         if(distant&&s.viewDepth>=s.distantRange)continue;
@@ -1543,8 +1821,8 @@ void Renderer::particlePass(float aspect,int viewportHeight){
         const float radius=(fullGlow||distant)?.5f*simd_length(s.offsets[1]-s.offsets[0]):0.f;
         const bool soft=fullGlow&&radius>=1.f&&s.viewDepth<radius*12.f;
         if(runs.empty()||runs.back().id!=it->second||runs.back().src!=src||runs.back().dst!=dst||
-           runs.back().distant!=distant||runs.back().soft!=soft)
-            runs.push_back({it->second,src,dst,GLint(stream.size()/spriteStride),0,distant,soft});
+           runs.back().distant!=distant||runs.back().soft!=soft||runs.back().cutoff!=s.alphaTestRef)
+            runs.push_back({it->second,src,dst,GLint(stream.size()/spriteStride),0,distant,soft,s.alphaTestRef});
         auto c=s.color;auto p=s.center;
         float spriteScale=1;
         if(distant){
@@ -1588,10 +1866,13 @@ void Renderer::particlePass(float aspect,int viewportHeight){
         glVertexAttribPointer(4,4,GL_FLOAT,GL_FALSE,bytes,offset(28));
     };
     int previous=-1;
+    float cutoff=-1.f;
     for(auto& r:runs){
         const bool glint=r.src==GL_ONE_MINUS_SRC_ALPHA&&r.dst==GL_ONE_MINUS_SRC_ALPHA;
         const int pass=glint?5:r.distant?6:r.soft?10:4;
-        if(pass!=previous){glUniform4f(mode,pass,0,0,0);previous=pass;}
+        if(pass!=previous||cutoff!=r.cutoff){
+            glUniform4f(mode,pass,0,r.cutoff,0);previous=pass;cutoff=r.cutoff;
+        }
         if(glint)glBlendFunc(GL_SRC_ALPHA,GL_ONE);
         else glBlendFunc(r.src,r.dst);
         glBindTexture(GL_TEXTURE_2D,r.id);
@@ -1642,6 +1923,12 @@ void Renderer::firstPerson(){
 }
 
 void Renderer::render(int width,int height,float dt,FrameWorkers::Batch animation){
+    ++visualFrame;
+    // The prior frame's transparent queue has already been submitted.
+    for(auto it=scripted.begin();it!=scripted.end();){
+        if(it->second.lastFrame+1<visualFrame)it=scripted.erase(it);
+        else ++it;
+    }
     attachmentDraws={};handVertices=savedMatrices=0;
     bool scaled=prepareTarget(width,height,dt);
     uniformsValid=false;
@@ -1650,6 +1937,8 @@ void Renderer::render(int width,int height,float dt,FrameWorkers::Batch animatio
     glEnable(GL_DEPTH_TEST);
     for(int i=0;i<4;i++)glEnableVertexAttribArray(i);
     glActiveTexture(GL_TEXTURE1);glBindTexture(GL_TEXTURE_2D,detail);glActiveTexture(GL_TEXTURE0);
+    glActiveTexture(GL_TEXTURE3);glBindTexture(GL_TEXTURE_2D,objectLightmaps?objectLightmaps:white);glActiveTexture(GL_TEXTURE0);
+    if(videos)videos->advance(dt);
     glClearColor(fog.color.x,fog.color.y,fog.color.z,1);
     seconds+=dt;
     camera=m.camera;eye=camera.columns[3].xyz;
@@ -1730,16 +2019,23 @@ void Renderer::render(int width,int height,float dt,FrameWorkers::Batch animatio
     sceneryPass=true;
     for(size_t i=0;i<scenery.size();i++){
         auto& s=scenery[i];if(!s.visible||!s.alpha)continue;
-        for(auto& p:s.mesh->parts)if(p.transparent||p.textureFade){
-            auto [it,added]=cached.try_emplace(&p);
-            if(added)it->second=upload(p,false);
+        const auto& parts=(s.animated?s.animated:s.mesh)->parts;
+        for(size_t j=0;j<parts.size();++j){
+            const auto& p=parts[j];
+            if(!p.transparent&&!p.textureFade)continue;
+            const auto batch=[&](){
+                if(s.animated)return sceneryParts[s.firstPart+j];
+                auto [it,added]=cached.try_emplace(&p);
+                if(added)it->second=upload(p,false);
+                return it->second;
+            }();
             auto& instance=m.scene.instances[i];
             if(p.textureFade){
                 // Unspecified ranges occur on imported scenery. Use the
                 // standard barracks range only when a material opts in.
                 const float end=instance.textureFadeMaxDistance>0?instance.textureFadeMaxDistance:70.f;
-                draw(it->second,instance.matrix,8,1.f/(end*end));
-            }else draw(it->second,instance.matrix);
+                draw(batch,instance.matrix,8,1.f/(end*end),s.lightRect);
+            }else draw(batch,instance.matrix,0,0,s.lightRect);
         }
     }
     sceneryPass=false;
@@ -1749,6 +2045,22 @@ void Renderer::render(int width,int height,float dt,FrameWorkers::Batch animatio
         flags[i]->updateVisual(dt,m.world->conquestState()->points()[i].team,[&]{return m.random.next();});
         auto root=matrix_identity_float4x4;root.columns[3].xyz=p.position;
         for(auto& piece:flags[i]->draws())if(piece.mesh)mesh(*piece.mesh,root*piece.relative,piece.scale,true);
+    }
+    for(size_t i=0;i<captureModels.size();++i){
+        const auto& d=m.conquest.bases[i];
+        const auto& f=m.world->conquestState()->flags().at(i);
+        const auto base=placementTransform(d.position,d.rotation);
+        auto paint=[&](ConquestFlagModel& model,const M4& pose){
+            if(!visible(pose.columns[3].xyz,20))return;
+            model.updateVisual(dt,d.team,[&]{return m.random.next();});
+            for(const auto& piece:model.draws())if(piece.mesh)mesh(*piece.mesh,pose*piece.relative,piece.scale,piece.animated);
+        };
+        paint(*captureModels[i].base,base);
+        if(f.location==CaptureFlagState::Location::Carried&&f.carrier==m.world->playerState().id&&
+           (!m.world->driving()||m.world->firstPersonVehicleCamera()))continue;
+        auto pose=f.location==CaptureFlagState::Location::Home?base*placementTransform(d.flagOffset,d.flagRotation):
+            placementTransform(f.position,d.flagRotation);
+        paint(*captureModels[i].flag,pose);
     }
     earlyExterior.join();lateExterior.join();
     vehicles(scaled?fboHeight:height);
@@ -1780,13 +2092,110 @@ void Renderer::render(int width,int height,float dt,FrameWorkers::Batch animatio
 }
 
 namespace mobile {
+// Build one bounded atlas for level-local baked lighting. A separate sampler
+// avoids replacing the terrain detail sampler or the actor bone texture.
+std::map<std::string,Renderer::LightRect> Renderer::buildLightmaps(){
+    std::map<std::string,LightRect> rects;
+    for(const auto& instance:m.scene.instances)if(!instance.lightmap.empty())
+        rects.try_emplace(instance.lightmap);
+    if(rects.empty())return rects;
+    const auto root=m.terrain.prefix+"/objectlightmaps/palette";
+    Bytes palette;
+    size_t header=0,stride=0;
+    for(auto extension:{".pal",".act"}){
+        const auto file=root+extension;
+        if(!m.assets.contains(file))continue;
+        try{
+            palette=m.assets.read(file);
+            header=std::filesystem::path(file).extension()==".pal"?24:0;stride=header?4:3;
+            if(palette.size()>=header+stride*256)break;
+            palette.clear();
+        }catch(const std::exception& e){LOGI("Lightmap palette %s: %s",file.c_str(),e.what());}
+    }
+    GLint limit=0;glGetIntegerv(GL_MAX_TEXTURE_SIZE,&limit);
+    const unsigned grid=unsigned(std::ceil(std::sqrt(double(rects.size()))));
+    // A 4096-square RGB565 atlas is at most 32 MiB, independent of the
+    // number or original resolution of lightmaps in a mod.
+    const unsigned tile=std::min(256u,(unsigned(std::min(limit,4096))/grid)&~1u);
+    if(tile<4)return {};
+    const unsigned edge=grid*tile;
+    std::vector<uint16_t> rgb(size_t(edge)*edge);
+    unsigned uploaded=0;
+    for(auto& [file,rect]:rects){
+        try{
+            auto bytes=m.assets.read(file);
+            const bool tga=std::filesystem::path(file).extension()==".tga";
+            // Retail indexed TGAs can contain a dummy grayscale table.
+            // ObjectLightmaps/Palette.pal or Palette.act supplies the colors.
+            if(tga&&!palette.empty()&&bytes.size()>=18&&bytes[1]==1&&bytes[2]==1&&bytes[7]==24&&
+               bytes.size()>=size_t(18+bytes[0]+768)){
+                uint8_t* entry=bytes.data()+18+bytes[0];
+                for(size_t n=0;n<256;++n){
+                    const auto* c=palette.data()+header+stride*n;
+                    entry[3*n]=c[2];entry[3*n+1]=c[1];entry[3*n+2]=c[0];
+                }
+            }
+            const auto inner=tile-2;
+            auto image=tga?decodeMenuTGA(bytes):decodeDDSForTile(bytes,inner);
+            demand(image.width&&image.height,"Empty lightmap");
+            const unsigned x0=uploaded%grid*tile,y0=uploaded/grid*tile;
+            // Resample at texel centers and duplicate the outer row/column.
+            // A half-texel shift here is visible on thin, tightly packed UV islands.
+            struct Sample{unsigned a,b,f;};
+            auto axis=[&](unsigned size){
+                std::vector<Sample> samples(tile);
+                for(unsigned n=0;n<tile;++n){
+                    const float coord=std::clamp((float(std::clamp(n,1u,inner))-.5f)*size/inner-.5f,0.f,float(size-1));
+                    const auto first=unsigned(coord);
+                    samples[n]={first,std::min(first+1,size-1),unsigned((coord-first)*256+.5f)};
+                }
+                return samples;
+            };
+            const auto cols=axis(image.width),rows=axis(image.height);
+            for(unsigned y=0;y<tile;++y){
+                auto* dest=rgb.data()+size_t(y0+y)*edge+x0;
+                const auto row=rows[y];
+                const auto* a=image.rgba.data()+size_t(row.a)*image.width*4;
+                const auto* b=image.rgba.data()+size_t(row.b)*image.width*4;
+                for(unsigned x=0;x<tile;++x){
+                    const auto col=cols[x];
+                    auto channel=[&](unsigned c,unsigned maxValue){
+                        const auto i=4*col.a+c,j=4*col.b+c;
+                        const unsigned top=a[i]*(256-col.f)+a[j]*col.f;
+                        const unsigned bottom=b[i]*(256-col.f)+b[j]*col.f;
+                        const unsigned v=top*(256-row.f)+bottom*row.f;
+                        return (v*maxValue+8355840u)/16711680u;
+                    };
+                    dest[x]=uint16_t((channel(0,31)<<11)|(channel(1,63)<<5)|channel(2,31));
+                }
+            }
+            const float span=float(inner)/edge;
+            rect={(x0+1.f)/edge,(y0+1.f)/edge,span,span};
+            ++uploaded;
+        }catch(const std::exception& e){LOGI("Object lightmap %s: %s",file.c_str(),e.what());}
+    }
+    if(!uploaded)return {};
+    glGenTextures(1,&objectLightmaps);
+    glBindTexture(GL_TEXTURE_2D,objectLightmaps);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D,0,GL_RGB,edge,edge,0,GL_RGB,GL_UNSIGNED_SHORT_5_6_5,rgb.data());
+    LOGI("Static lighting %u/%zu maps, %u px per tile, %ux%u RGB565",uploaded,rects.size(),tile,edge,edge);
+    return rects;
+}
 void Renderer::buildScenery(){
     // Bake only immutable opaque objects. Poses for moving parts and alpha
     // surfaces still come from their original instance at draw time.
     constexpr size_t maxVertices=1200000;
     const size_t pageSize=wideIndices?300000:65535;
-    using Key=std::tuple<std::string,bool,float,bool,bool>;
+    auto lightRects=buildLightmaps();
+    using Key=std::tuple<std::string,bool,float,bool,bool,bool>;
     std::map<Key,size_t> materials;
+    // The scene owns the strings for the duration of this grouping pass.
+    using AnimationKey=std::tuple<const Mesh*,std::string_view,std::string_view,std::string_view>;
+    std::map<AnimationKey,size_t> animationGroups;
     size_t total=0;
     stream.clear();
     auto commit=[&](){
@@ -1801,11 +2210,24 @@ void Renderer::buildScenery(){
         }
         stream.clear();materials.clear();
     };
-    unsigned i=0;
     for(const auto& object:m.scene.instances){
+        // Visibility is indexed by the full scene, including collision-only
+        // instances. A separate count of drawn objects drifts on hidden nodes.
+        const auto sceneIndex=unsigned(scenery.size());
         const auto& geo=m.scene.meshes.at(object.mesh);
         scenery.emplace_back();
         auto& s=scenery.back();s.mesh=&geo;
+        if(!object.animatedSkin.empty()&&object.sceneObject<m.scene.objects.size()){
+            if(const auto* p=ScriptedBundlePlayer::binding(m.scene.objects,object.sceneObject)){
+                AnimationKey key{&geo,object.animatedSkin,p->at("createskeleton"),p->at("setanimationstate")};
+                auto [it,added]=animationGroups.try_emplace(key,sceneryAnimations.size()+1);
+                if(added)sceneryAnimations.push_back({p,0,{},{}});
+                s.animation=it->second;
+                s.placement=sceneryAnimations[s.animation-1].instances++;
+            }
+        }
+        if(!object.visible)continue;
+        if(auto it=lightRects.find(object.lightmap);it!=lightRects.end())s.lightRect=it->second;
         const auto& mat=object.matrix;
         V3 lo={1e10f,1e10f,1e10f},hi=-lo;
         size_t count=0;
@@ -1819,7 +2241,7 @@ void Renderer::buildScenery(){
             }
         }
         s.center=(lo+hi)*.5f;s.radius=simd_length(hi-lo)*.5f+.1f;
-        if(!object.moving&&count>0&&count<65536&&total+count<=maxVertices){
+        if(!object.moving&&object.animatedSkin.empty()&&count>0&&count<65536&&total+count<=maxVertices){
             s.merged=true;
             total+=count;
             if(stream.size()/10+count>pageSize)commit();
@@ -1829,20 +2251,29 @@ void Renderer::buildScenery(){
             for(const auto& part:geo.parts){
                 if(part.transparent||part.textureFade||part.indices.empty())continue;
                 const float cutoff=part.alphaTest?part.alphaTestRef:-1.f;
-                auto [it,add]=materials.emplace(Key{part.texture,part.lighting,cutoff,part.twoSided,part.depthWrite},page.materials.size());
+                const bool mapped=s.lightRect[3]>0&&part.lightmapUV.size()==part.vertices.size();
+                auto [it,add]=materials.emplace(Key{part.texture,part.lighting,cutoff,part.twoSided,part.depthWrite,mapped},page.materials.size());
                 if(add){
                     page.materials.emplace_back();
                     auto& material=page.materials.back();
+                    material.batch.uv2=mapped;
                     material.texture=part.texture;material.batch.lit=part.lighting;material.batch.cutoff=cutoff;
                     material.batch.twoSided=part.twoSided;material.batch.depthWrite=part.depthWrite;
                 }
                 auto& material=page.materials[it->second];
                 unsigned base=stream.size()/10;
-                material.slices.push_back({i,unsigned(page.source.size()),unsigned(part.indices.size())});
+                material.slices.push_back({sceneIndex,unsigned(page.source.size()),unsigned(part.indices.size())});
+                size_t vertexIndex=0;
                 for(auto& v:part.vertices){
                     auto p=mat*simd_make_float4(v.position,1);
                     auto n=mat*simd_make_float4(v.normal,0);
-                    stream.insert(stream.end(),{p.x,p.y,p.z,n.x,n.y,n.z,v.uv.x,v.uv.y,v.spriteOffset.x,v.spriteOffset.y});
+                    V2 secondary=v.spriteOffset;
+                    if(mapped){
+                        const auto& rect=s.lightRect;const auto& uv=part.lightmapUV[vertexIndex];
+                        secondary={rect[0]+uv.x*rect[2],rect[1]+uv.y*rect[3]};
+                    }
+                    ++vertexIndex;
+                    stream.insert(stream.end(),{p.x,p.y,p.z,n.x,n.y,n.z,v.uv.x,v.uv.y,secondary.x,secondary.y});
                 }
                 for(auto idx:part.indices){
                     demand(idx<part.vertices.size(),"Bad static index");
@@ -1850,9 +2281,33 @@ void Renderer::buildScenery(){
                 }
             }
         }
-        ++i;
     }
     commit();
+    // Repeated animated scenery can enter the view by the thousands on a
+    // turn or deployment. Keep a bounded set of private poses for this map.
+    // Large meshes and the rest of the scene still use the lazy path.
+    size_t remaining=24u*1024*1024;
+    for(size_t i=0;i<scenery.size();++i){
+        const auto& s=scenery[i];
+        if(!s.animation)continue;
+        auto& group=sceneryAnimations[s.animation-1];
+        if(group.instances<2)continue;
+        const auto& object=m.scene.instances[i];
+        if(!s.placement&&remaining&&s.mesh->collision.empty()&&s.mesh->collisionLods.empty()){
+            try{
+                group.prototype=std::make_unique<ScriptedBundlePlayer>(m.assets,m.animations.definitions,
+                    *s.mesh,object.animatedSkin,*group.binding,0);
+                const auto bytes=group.prototype->estimatedInstanceBytes();
+                const auto count=std::min(group.instances,remaining/bytes);
+                group.prepared.resize(count);
+                remaining-=count*bytes;
+            }catch(const std::bad_alloc&){throw;}
+            catch(const std::exception&){continue;} // Preserve normal per-object diagnostics on first use.
+        }
+        if(s.placement<group.prepared.size())
+            group.prepared[s.placement].player=std::make_unique<ScriptedBundlePlayer>(
+                *group.prototype,uint32_t(object.objectId));
+    }
     if(sceneProgram){
         // Beyond the baked vertex budget, reuse one GPU mesh for repeated
         // static scenery. Transparent parts keep the original ordered pass.
@@ -1860,7 +2315,7 @@ void Renderer::buildScenery(){
         for(const auto& item:scenery)if(!item.merged)++counts[item.mesh];
         for(size_t n=0;n<scenery.size();++n){
             auto& item=scenery[n];
-            if(item.merged||m.scene.instances[n].moving||counts[item.mesh]<3)continue;
+            if(item.merged||!m.scene.instances[n].visible||m.scene.instances[n].moving||!m.scene.instances[n].animatedSkin.empty()||counts[item.mesh]<3)continue;
             auto [it,added]=groupIds.try_emplace(item.mesh,0);
             if(added){
                 bool opaque=false,safe=true;
@@ -1869,7 +2324,7 @@ void Renderer::buildScenery(){
                 }
                 if(opaque&&safe){
                     auto& group=repeated.emplace_back();
-                    group.mesh=item.mesh;group.poses.reserve(counts[item.mesh]);
+                    group.mesh=item.mesh;group.poses.reserve(counts[item.mesh]);group.lightRects.reserve(counts[item.mesh]);
                     it->second=repeated.size();
                 }
             }
@@ -1879,22 +2334,132 @@ void Renderer::buildScenery(){
     }
     LOGI("Scenery %zu instances, %zu vertices in %zu pages",scenery.size(),total,pages.size());
 }
+// A scripted bundle copies its source mesh, then SkinnedMesh::update only
+// moves vertices. Compare the resulting positions, not the clock or state
+// name: identical templates can follow different random animation branches.
+static bool sameSkinPositions(const Mesh& a,const Mesh& b){
+    if(a.parts.size()!=b.parts.size())return false;
+    for(size_t i=0;i<a.parts.size();++i){
+        const auto& x=a.parts[i].vertices;
+        const auto& y=b.parts[i].vertices;
+        if(x.size()!=y.size())return false;
+        for(size_t j=0;j<x.size();++j)
+            if(std::memcmp(&x[j].position,&y[j].position,3*sizeof(float)))return false;
+    }
+    return true;
+}
 void Renderer::drawScenery(float aspect,float fov){
     sceneCalls=sceneInstances=0;
+    // Replacing the same two GPU buffers between many tiny draws (e.g.
+    // animated undergrowth) serializes the renderer on some GLES drivers.
+    // Pack each page before drawing. Never overwrite a page needed by alpha.
+    stream.clear();indices.clear();sceneryParts.clear();individualScenery.clear();
+    size_t page=0;
+    auto commit=[&]{
+        if(stream.empty())return;
+        bindVehicleArray(0);
+        auto& dst=sceneryStreams[page++];
+        glBindBuffer(GL_ARRAY_BUFFER,dst.vertices);
+        glBufferData(GL_ARRAY_BUFFER,stream.size()*sizeof(float),stream.data(),GL_STREAM_DRAW);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER,dst.indices);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER,indices.size()*sizeof(uint16_t),indices.data(),GL_STREAM_DRAW);
+        lastV=lastI=0;
+        stream.clear();indices.clear();
+    };
     for(size_t i=0;i<scenery.size();i++){
         auto& s=scenery[i];const auto& instance=m.scene.instances[i];
+        if(!instance.visible)continue;
         bool vis=sceneVisibility.empty()?instance.moving||visible(s.center,s.radius):sceneVisibility[i]!=0;
         if(s.merged&&vis!=s.visible)pages[s.page].changed=true;
         s.visible=vis;
         if(!vis||s.merged)continue;
         if(sceneInstancing&&s.group){
             repeated[s.group-1].poses.push_back(instance.matrix);
+            repeated[s.group-1].lightRects.push_back(s.lightRect);
             continue;
         }
-        for(auto& part:s.mesh->parts)if(!part.transparent&&!part.textureFade){
+        s.animated=nullptr;
+        if(s.animation){
+            auto& group=sceneryAnimations[s.animation-1];
+            s.animated=scriptPose(0,instance.objectId,&instance,*s.mesh,instance.animatedSkin,
+                group.binding,0,m.world->frames(),&group,s.placement);
+        }
+        individualScenery.push_back(i);
+    }
+    // Consecutive solid copies use one material and one ordered array of
+    // transforms. When the poses diverge, keep each set of skinned positions
+    // in the page and let the vertex index select the corresponding matrix.
+    constexpr size_t maxPoses=48;
+    for(size_t n=0;n<individualScenery.size();){
+        auto& s=scenery[individualScenery[n]];
+        if(!s.animated){++n;continue;}
+        const auto& parts=s.animated->parts;
+        s.firstPart=sceneryParts.size();
+        s.run=1;s.poseVertices=0;s.firstVertex=0;
+        bool identical=true;
+        if(sceneInstancing&&instanceMatrices&&!s.alpha&&parts.size()==1){
+            const auto& part=parts.front();
+            const size_t vertices=part.vertices.size();
+            if(vertices&&!part.indices.empty()){
+                const bool mapped=part.lightmapUV.size()==vertices;
+                const size_t limit=std::min({maxPoses,individualScenery.size()-n,65536/vertices});
+                while(s.run<limit){
+                    const auto& next=scenery[individualScenery[n+s.run]];
+                    if(!next.animated||next.mesh!=s.mesh||(mapped&&next.lightRect!=s.lightRect))break;
+                    if(identical&&!sameSkinPositions(*s.animated,*next.animated))identical=false;
+                    ++s.run;
+                }
+                if(!identical)s.poseVertices=unsigned(vertices);
+            }
+        }
+        for(const auto& part:parts){
+            auto& b=sceneryParts.emplace_back(meshMaterial(part));
+            if(!b.count)continue;
+            const unsigned copies=identical?1:s.run;
+            if(stream.size()/10+part.vertices.size()*copies>65536)commit();
+            if(page==sceneryStreams.size()){
+                auto& dst=sceneryStreams.emplace_back();
+                glGenBuffers(1,&dst.vertices);glGenBuffers(1,&dst.indices);
+            }
+            b.v=sceneryStreams[page].vertices;b.i=sceneryStreams[page].indices;
+            b.start=unsigned(indices.size());
+            s.firstVertex=unsigned(stream.size()/10);
+            packVertices(part,s.firstVertex);
+            packIndices(part,s.firstVertex);
+            for(unsigned j=1;j<copies;++j){
+                const auto& next=scenery[individualScenery[n+j]].animated->parts.front();
+                const size_t base=stream.size()/10;
+                packVertices(next,base);
+                packIndices(next,base);
+            }
+            b.count=GLsizei(indices.size()-b.start);
+        }
+        n+=s.run;
+    }
+    commit();
+    // Interleave animated and rigid draws in the original instance order.
+    std::array<M4,maxPoses> poses;
+    for(size_t n=0;n<individualScenery.size();++n){
+        const auto i=individualScenery[n];
+        const auto& s=scenery[i];
+        const auto& instance=m.scene.instances[i];
+        if(s.animated&&s.run>1){
+            for(unsigned j=0;j<s.run;++j)poses[j]=m.scene.instances[individualScenery[n+j]].matrix;
+            drawSingle(sceneryParts[s.firstPart],instance.matrix,0,0,s.lightRect,poses.data(),GLsizei(s.run),
+                s.firstVertex,s.poseVertices);
+            submittedParts+=s.run;
+            sceneInstances+=s.run;++sceneCalls;
+            n+=s.run-1;
+            continue;
+        }
+        const auto& parts=(s.animated?s.animated:s.mesh)->parts;
+        for(size_t j=0;j<parts.size();++j){
+            const auto& part=parts[j];
+            if(part.transparent||part.textureFade)continue;
+            if(s.animated){draw(sceneryParts[s.firstPart+j],instance.matrix,0,0,s.lightRect);continue;}
             auto [it,added]=cached.try_emplace(&part);
             if(added)it->second=upload(part,false);
-            draw(it->second,instance.matrix);
+            draw(it->second,instance.matrix,0,0,s.lightRect);
         }
     }
     if(sceneInstancing&&!repeated.empty())drawSceneGroups(aspect,fov);

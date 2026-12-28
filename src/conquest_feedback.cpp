@@ -5,6 +5,7 @@ namespace bf {
 std::array<bool,3> conquestMapTicketBlink(const ConquestState& state,
     const std::vector<ConquestPlayer>& players,const std::vector<ConquestSpawnGroupInput>& groups,
     bool spawnInterface) {
+    if(state.catalog().settings.captureTheFlag)return {};
     std::array<uint32_t,3> area={0,0,0};
     for(size_t n=0;n<state.points().size();++n) {
         const auto& p=state.points()[n];
@@ -56,7 +57,7 @@ ConquestFeedbackOutput ConquestFeedback::mapPaint(const std::array<bool,3>& valu
 }
 ConquestFeedbackOutput ConquestFeedback::updateScore(const ConquestState& state,const ConquestFeedbackContext& c) {
     ConquestFeedbackOutput out;
-    if(c.menuSuppressed){out.heartbeat=ConquestFeedbackOutput::Heartbeat::Stop;return out;}
+    if(state.catalog().settings.captureTheFlag||c.menuSuppressed){out.heartbeat=ConquestFeedbackOutput::Heartbeat::Stop;return out;}
     if(!c.playing||!c.localPlayer||(c.localTeam!=1&&c.localTeam!=2))return out;
     // Game::getNumberOfTickets returns the authored unsigned total, not the
     // capacity/ratio-scaled restart score. Original converts both to float.

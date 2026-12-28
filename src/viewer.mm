@@ -1439,7 +1439,7 @@ static bf::FrontAirSettings savedAirSettings(const bf::GameModActivation& mod){
     }
     cameraShakes=bf::CameraShakeDefinitions::forVehicles(assets,presentationModels);
     for(const auto& issue:cameraShakes.issues)std::cout<<"Camera shake import: "<<issue<<'\n';
-    kitProfile=bf::KitMenuProfile::load(assets,t.prefix);
+    kitProfile=bf::KitMenuProfile::load(assets,t.prefix,vehicleModels.roster);
     std::vector<std::string> kitNames;for(const auto& [team,kits]:kitProfile.teams){(void)team;for(const auto& [index,kit]:kits){(void)index;kitNames.push_back(kit.objectTemplate);}}
     for(const auto& [name,object]:vehicleModels.spawnTemplates)
         if(!object.nodes.empty()&&object.nodes.front().type=="kit"&&std::find(kitNames.begin(),kitNames.end(),name)==kitNames.end())
@@ -1701,7 +1701,6 @@ static bf::FrontAirSettings savedAirSettings(const bf::GameModActivation& mod){
             bf::HandheldVisualDefinition::load(assets,item.name,item.source,soldierInventoryCatalog.geometryDeclarations),landAnimations.definitions);
         for(const auto& [node,mesh]:model->geometry)
             loadMeshBatches(std::map<std::string,bf::Mesh>{{model->definition.nodes[node].mesh,mesh}});
-        loadMeshBatches(model->childVariantMeshes());
         handheldModels[name]=std::move(model);
     }catch(const std::exception& e){std::cout<<"Handheld model boundary "<<name<<": "<<e.what()<<'\n';}
     for(const auto& [name,kit]:soldierInventoryCatalog.kits) {
@@ -1758,7 +1757,8 @@ static bf::FrontAirSettings savedAirSettings(const bf::GameModActivation& mod){
     std::cout<<"Original vehicle models="<<vehicleModels.vehicles.size()<<" unique meshes="<<vehicleModels.meshes.size()<<'\n';
     // PatchTerrain::drawWater returns immediately for maps with zero water level.
     const bool visibleWater=!t.finiteWater&&bf::WaterSurface::hasVisibleCells(t);
-    waterAppearance=visibleWater?bf::WaterAppearance::load(assets.text(t.prefix+"/init.con")):bf::WaterAppearance{};
+    const auto levelRender=bf::LevelRenderSettings::load(assets,t.prefix);
+    waterAppearance=visibleWater?bf::WaterAppearance::load(levelRender.waterScript):bf::WaterAppearance{};
     if(modExtensions&&modExtensions->handles("waterSurface")){
         bf::ModExtensionEvent event;event.strings["level"]=t.name;
         for(const auto& cmd:modExtensions->dispatch("waterSurface",event)){
@@ -1787,9 +1787,9 @@ static bf::FrontAirSettings savedAirSettings(const bf::GameModActivation& mod){
             finiteWaterDraws.push_back(batch);
         }
     } else waterSurface=bf::WaterSurface::load(terrain,waterAppearance,surfaceState.z>0);
-    fog=bf::WorldFog::load(assets.text(t.prefix+"/init.con"));
+    fog=levelRender.fog;
     authoredEnvironment=bf::AuthoredEnvironmentMap::load(assets,t.prefix);
-    standardMeshLighting=bf::StandardMeshLighting::load(assets,t.prefix);
+    standardMeshLighting=levelRender.lighting;
     if(!authoredEnvironment.texture2D.empty()){
         environmentTexture=retailTexture(authoredEnvironment.texture2D);
     }else if(!authoredEnvironment.source.empty()){
@@ -1876,7 +1876,7 @@ static bf::FrontAirSettings savedAirSettings(const bf::GameModActivation& mod){
     std::map<SceneryMaterial,CpuBatch> grouped;
     for(size_t i=0;i<scene.instances.size();++i) {
         const auto& instance=scene.instances[i];
-        if(instance.moving||instance.bfvForest||(collectibles&&collectibles->owns(i)))continue;
+        if(!instance.visible||instance.moving||instance.bfvForest||(collectibles&&collectibles->owns(i)))continue;
         for(const auto& part:scene.meshes.at(instance.mesh).parts) {
             auto& batch=grouped[{part.texture,part.transparent,part.depthWrite,part.twoSided,part.alphaTest,part.alphaTestRef}];auto base=uint32_t(batch.vertices.size());
             batch.treeSway|=treeSlots[i]!=0;
@@ -1907,7 +1907,7 @@ static bf::FrontAirSettings savedAirSettings(const bf::GameModActivation& mod){
         batches.push_back(draw);
     }
     for(size_t i=0;i<scene.instances.size();++i) {
-        const auto& instance=scene.instances[i];if(!instance.moving&&!(collectibles&&collectibles->owns(i)))continue;
+        const auto& instance=scene.instances[i];if(!instance.visible||(!instance.moving&&!(collectibles&&collectibles->owns(i))))continue;
         MovingSceneDraw moving;moving.instance=i;moving.treeSlot=treeSlots[i];const auto& parts=scene.meshes.at(instance.mesh).parts;
         for(size_t p=0;p<parts.size();++p){
             const auto& part=parts[p];if(part.indices.empty())continue;auto sceneryData=sceneryVertices(part,instance.matrix,t.worldSize,defaultModelColor,directionalMeshLighting?&standardMeshLighting:nullptr,moving.treeSlot);
@@ -3079,7 +3079,7 @@ static bf::FrontAirSettings savedAirSettings(const bf::GameModActivation& mod){
     hit.numbers["CrossHair/ShowCrossHair"]=showCrosshair;
     hit.numbers["Submarine/ShowPeriscope"]=periscope;
     const std::array<const char*,3> colors={"CrossHair/CrossHairRed","CrossHair/CrossHairGreen","CrossHair/CrossHairBlue"};
-    for(size_t i=0;i<colors.size();++i)hit.numbers[colors[i]]=crosshair.rgba[i]*crosshair.colorDivisor;
+    for(size_t i=0;i<colors.size();++i)hit.numbers[colors[i]]=crosshair.colorValues[i];
     hit.numbers["CrossHair/CrossHairAlpha"]=crosshair.rgba[3];
     return hitIndicationProfile.paint(hit);
 }
@@ -3118,6 +3118,8 @@ static bf::FrontAirSettings savedAirSettings(const bf::GameModActivation& mod){
         else if(control.selectedTeam>=0) {
             if(spawnMenu.requestTeam(control.selectedTeam,p.team)) {
                 bf::demand(jeepWorld->changeTeam(*physicsPreview,control.selectedTeam),"Authored team is unavailable");
+                if(!kitProfile.hasKit(control.selectedTeam,kitInteraction.selectedKit))
+                    kitInteraction.selectedKit=kitProfile.teams.at(control.selectedTeam).begin()->first;
                 [self updateSpawnMenu:0];
             }
         }
@@ -4893,8 +4895,11 @@ static bf::FrontAirSettings savedAirSettings(const bf::GameModActivation& mod){
             }
         }
         auto root=visual.world;for(unsigned axis=0;axis<3;++axis)root.columns[axis].xyz*=visual.scale[axis];
-        for(const auto& node:projectile.model.nodes)
-            drawVehicle(node.mesh,node.meshScale,bf::originalMatrixMultiply(node.model,root),255);
+        const auto& model=visual.variant?*visual.variant:projectile.model;
+        for(size_t i=0;i<model.nodes.size();++i){
+            const auto& node=model.nodes[i];
+            drawVehicle(node.mesh,node.meshScale,bf::originalMatrixMultiply(visual.localPose(i,model),root),255);
+        }
     };
     if(remoteProjectiles)for(const auto& visual:remoteProjectiles->visuals())drawProjectile(visual);
     if(jeepWorld)for(const auto& visual:jeepWorld->projectileVisuals())drawProjectile(visual);
@@ -5313,6 +5318,7 @@ static Renderer* loadMapRenderer(const bf::Terrain& terrain,bf::Vfs& assets,cons
     if(remote)assets.levelScriptMode={Role::Client,remote->level.gamePlayMode};
     else if(match&&match->versusAI&&!match->cooperative)assets.levelScriptMode={Role::Single,2};
     else assets.levelScriptMode={Role::ClientServer,(match?match->cooperative:hosted||skirmish)?4u:2u};
+    if(match&&!remote)assets.levelScriptMode.serverName=match->serverName;
     Renderer* renderer=[[Renderer alloc] initWithTerrain:terrain assets:assets rosterMode:hosted singleplayer:hosted||skirmish levelScript:levelScript remoteJoin:remote!=nullptr activeGame:mod];
     renderer->remoteWorld=remote!=nullptr;
     if(match)renderer->frontMatchSettings=*match;

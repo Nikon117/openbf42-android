@@ -6,5 +6,6 @@
 namespace bf {
 // Ordered projection of the mounted objects' AI scripts. Non-AI console
 // consumers run separately. Rejected declarations retain their file and line.
-std::vector<AiStartupDiagnostic> loadAiObjectDeclarations(Vfs&,AiTemplateRegistry&,AiWeaponTemplateRegistry* weapons=nullptr);
+std::vector<AiStartupDiagnostic> loadAiObjectDeclarations(Vfs&,AiTemplateRegistry&,AiWeaponTemplateRegistry* weapons=nullptr,
+    const std::vector<AiStartupCommand>& roundTemplates={});
 }

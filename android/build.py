@@ -164,11 +164,14 @@ def main():
     mode.add_argument('--native-only', action='store_true', help='Build the engine without game files')
     mode.add_argument('--unsigned-base', action='store_true',
                       help='Build the engine with empty game folders and skip APK signing')
+    mode.add_argument('--signed-base', action='store_true',
+                      help='Sign an empty APK for on-device game file detection')
     mode.add_argument('--base-apk', nargs='?', const='', metavar='APK',
                       help='Package and sign a release APK locally. Pick omitted paths in a dialog.')
     parser.add_argument('--reuse-content', action='store_true',help='Reuse the same local game data for incremental builds')
     args = parser.parse_args()
-    if args.reuse_content and (args.unsigned_base or args.base_apk is not None):
+    empty = args.unsigned_base or args.signed_base
+    if args.reuse_content and (empty or args.base_apk is not None):
         parser.error('--reuse-content only applies to local source builds')
     if args.base_apk is not None:
         from package_apk import complete_base
@@ -177,7 +180,7 @@ def main():
         return
     game = args.game
     cached = args.reuse_content and (OUT/'content.zip').is_file()
-    if not (args.native_only or args.unsigned_base or cached):
+    if not (args.native_only or empty or cached):
         from package_apk import game_files
         if not game and all((ROOT.parent.parent/d).is_dir() for d in ('Movies', 'Mods')):
             game = ROOT.parent.parent
@@ -189,7 +192,10 @@ def main():
         native(abi, tables, args.jobs)
     if not args.native_only:
         from package_apk import package
-        package(game, abis, not args.reuse_content, unsigned_base=args.unsigned_base)
+        package(game, abis, not args.reuse_content, unsigned_base=empty)
+        if args.signed_base:
+            from package_apk import sign_local
+            sign_local(OUT/'OpenBF42-Android-base-unsigned.apk', OUT/'OpenBF42-Android-base-signed.apk')
 
 
 if __name__ == '__main__':

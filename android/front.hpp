@@ -114,7 +114,8 @@ struct Front {
         }
         if(next==Page::InstantBattle)levels=FrontLevel::skirmishRows(catalog,files,lex);
         else{
-            std::string mode=host.numbers.at("Host/Create/GameType")==4?"coop":"conquest";
+            const auto type=host.numbers.at("Host/Create/GameType");
+            const std::string mode=type==4?"coop":type==1?"ctf":"conquest";
             for(auto& l:catalog)for(auto& m:l.modes)if(canonical(m)==mode){levels.push_back(l);break;}
         }
         for(size_t i=0;i<levels.size();i++)available.push_back(i);
@@ -149,11 +150,15 @@ struct Front {
                 if(i==rotationRow)b.selectedRow=i-rotationTop;
             }
             auto& modes=s.lists["Host/Create/GameTypeList"];modes.columns={0};
-            for(auto key:{"CONQUEST","COOP"}){
+            for(auto key:{"CONQUEST","COOP","CTF"}){
+                if(std::string_view(key)=="CTF"&&std::none_of(catalog.begin(),catalog.end(),[](const auto& level){
+                    return std::any_of(level.modes.begin(),level.modes.end(),[](const auto& mode){return canonical(mode)=="ctf";});
+                }))continue;
                 SpawnMenuListCell cell;cell.text=menuUTF8(lex.at(key));
                 std::replace(cell.text.begin(),cell.text.end(),'\n',' ');modes.rows.push_back({cell});
             }
-            modes.selectedRow=host.numbers.at("Host/Create/GameType")==4?1:0;
+            const auto type=host.numbers.at("Host/Create/GameType");
+            modes.selectedRow=type==4?1:type==1?2:0;
         }
         if(focus>=levels.size())return;
         auto& level=levels[focus];
@@ -180,9 +185,10 @@ struct Front {
             s.strings["Briefing/ObjectivesText"]=label(level.objectives.at(team));
             s.strings["InfoMenu/InfoMenuHeading"]=level.name;
             auto& type=s.strings["InfoMenu/InfoMenuGameType"];
-            type=menuUTF8(lex.at(creating&&settings->cooperative?"COOP":"CONQUEST"));
-            if(!level.conquestType.empty())type+=" "+label(level.conquestType);
-            s.strings["InfoMenu/InfoMenuObjectives"]=label(level.conquestObjectives);
+            const bool ctf=creating&&settings->captureTheFlag;
+            type=menuUTF8(lex.at(ctf?"CTF":creating&&settings->cooperative?"COOP":"CONQUEST"));
+            if(!ctf&&!level.conquestType.empty())type+=" "+label(level.conquestType);
+            s.strings["InfoMenu/InfoMenuObjectives"]=label(ctf?level.objectives.at(team):level.conquestObjectives);
             single.bindWelcome(s,lex,teams,100,creating?std::optional<float>(settings->ticketRatio):std::nullopt);
             for(int i=1;i<=5;i++)s.strings["InfoMenu/InfoMenuComments"+std::to_string(i)]="";
         }
@@ -376,7 +382,7 @@ struct Front {
             }
             if(b=="Host/Create/LevelsList"&&first+i<available.size())selected=focus=available[first+i];
             if(b=="Host/Create/SelectedLevelsList"&&rotationTop+i<rotation.size()){rotationRow=rotationTop+i;focus=rotation[rotationRow];}
-            if(b=="Host/Create/GameTypeList"&&i<2){host.numbers["Host/Create/GameType"]=i?4:2;go(Page::CreateGame);}
+            if(b=="Host/Create/GameTypeList"&&i<3){host.numbers["Host/Create/GameType"]=i==2?1:i?4:2;go(Page::CreateGame);}
             return;
         }
         for(auto it=layout.buttons.rbegin();it!=layout.buttons.rend();++it)if(it->contains(p.x,p.y)){

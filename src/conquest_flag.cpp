@@ -8,19 +8,36 @@ ConquestFlagModel::ConquestFlagModel(Vfs& v,const VehicleModels& models,const st
     catalog(&models),definition(&models.controlPoints.at(canonical(name))),assets(&v) {
     if(definition->model.nodes.size()>1)firstScale=definition->model.nodes[1].meshScale;
     for(size_t n=0;n<definition->model.nodes.size();++n) {
-        const auto& node=definition->model.nodes[n];if(node.type!="animatedbundle")continue;
-        demand(node.properties.count("createskeleton")&&node.properties.count("setanimationstate"),"Control-point AnimatedBundle lacks authored skeleton/state");
-        SoldierVisualPart part;part.name=node.name;part.type=node.type;part.source=node.source;
+        const auto& nodes=definition->model.nodes;
+        const auto& node=nodes[n];
+        if(node.type!="animatedbundle"&&node.animatedSkin.empty())continue;
+        const auto* binding=ScriptedBundlePlayer::binding(nodes,n);
+        if(!binding)continue; // No clip declared. Keep the mesh in its bind pose.
+        if(binding!=&node.properties){
+            // Additional skins on the same rig must follow the already
+            // sampled parent, including random choices and transitions.
+            if(!node.mesh.empty()&&!node.animatedSkin.empty())for(const auto& parent:animated){
+                if(&nodes[parent->node].properties!=binding)continue;
+                auto skin=decodeTrackSkin(v.read(resolveLevelFile(v,v.levelPrefix(),node.animatedSkin)));
+                linked.emplace(n,LinkedSkin{parent.get(),SkinnedMesh(models.meshes.at(node.mesh),
+                    std::move(skin),parent->model.skeleton())});
+                break;
+            }
+            continue;
+        }
+        SoldierVisualPart part;part.name=node.name;part.type="animatedbundle";part.source=node.source;
         if(!node.standardGeometryFile)part.mesh=node.mesh;
-        part.skin=node.animatedSkin;part.skeleton=canonical(node.properties.at("createskeleton"));part.scale=node.meshScale;
-        const int state=states.find(node.properties.at("setanimationstate"));demand(state>=0,"Missing control-point animation state");
-        animated.push_back(std::make_unique<Animated>(n,v,std::move(part),states,state));
+        part.skin=resolveLevelFile(v,v.levelPrefix(),node.animatedSkin);
+        part.skeleton=resolveLevelFile(v,v.levelPrefix(),node.properties.at("createskeleton"));part.scale=node.meshScale;
+        const int state=states.find(node.properties.at("setanimationstate"));demand(state>=0,("Missing control-point animation state: "+node.properties.at("setanimationstate")+" on "+node.name).c_str());
+        try{animated.push_back(std::make_unique<Animated>(n,v,std::move(part),states,state));}
+        catch(const std::exception& e){throw std::runtime_error("Control point "+node.name+": "+e.what());}
         if(node.standardGeometryFile)animated.back()->rigid=&catalog->meshes.at(node.mesh);
     }
 }
 void ConquestFlagModel::selectTeam(int team) {
     if(team==currentTeam)return;currentTeam=team;
-    if(definition->model.nodes.size()<2||definition->model.nodes[1].type!="animatedbundle")return;
+    if(definition->model.nodes.size()<2||definition->model.nodes.front().type!="controlpoint"||definition->model.nodes[1].type!="animatedbundle")return;
     const auto found=definition->teamGeometry.find(team);firstVisible=found!=definition->teamGeometry.end()&&!found->second.mesh.empty();
     if(!firstVisible)return;const auto& selected=found->second;firstScale=selected.meshScale;
     for(auto& entry:animated)if(entry->node==1){
@@ -29,7 +46,21 @@ void ConquestFlagModel::selectTeam(int team) {
         // skeleton only if the new geometry exposes IAnimatedMesh.
         entry->rigid=selected.standardGeometryFile?&mesh:nullptr;
         if(entry->rigid)entry->model.geometry=SkinnedMesh{};
-        else entry->model.replaceGeometry(mesh,decodeTrackSkin(assets->read(selected.animatedSkin)));
+        else try{
+            const auto path=resolveLevelFile(*assets,assets->levelPrefix(),selected.animatedSkin);
+            auto skin=decodeTrackSkin(assets->read(path));
+            // An inherited team mesh can be authored for a different rig.
+            // Retain its bind geometry if the active skeleton cannot supply
+            // its influences. Never reuse the previous team's deformed mesh.
+            const auto& pose=entry->model.skeleton();
+            const bool compatible=std::all_of(skin.vertices.begin(),skin.vertices.end(),[&](const auto& vertex){
+                return std::all_of(vertex.influences.begin(),vertex.influences.end(),[&](const auto& influence){
+                    return pose.find(skin.boneNames.at(influence.bone))>=0;
+                });
+            });
+            if(compatible)entry->model.replaceGeometry(mesh,std::move(skin));
+            else{entry->rigid=&mesh;entry->model.geometry=SkinnedMesh{};}
+        }catch(const std::exception& e){throw std::runtime_error("Control point "+selected.name+" "+selected.animatedSkin+": "+e.what());}
     }
 }
 void ConquestFlagModel::updateVisual(float seconds,int team,const AnimationRandom& random) {
@@ -49,6 +80,10 @@ void ConquestFlagModel::updateVisual(float seconds,int team,const AnimationRando
             if(entry->rigid)mesh=entry->rigid;
             else if(!entry->model.geometry.mesh.parts.empty()){mesh=&entry->model.geometry.mesh;dynamic=true;}
             break;
+        }
+        if(auto it=linked.find(n);it!=linked.end()){
+            it->second.geometry.update(it->second.parent->model.skeleton());
+            mesh=&it->second.geometry.mesh;dynamic=true;
         }
         if(mesh)draws_.push_back({mesh,node.model,n==1?firstScale:node.meshScale,dynamic});
     }

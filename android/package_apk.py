@@ -146,7 +146,7 @@ def add_training(z):
 def empty_game(z):
     # Use explicit ZIP directories so they survive extraction without marker files.
     folders = set()
-    for leaf in ('Media', 'Mods/bf1942/Archives/bf1942/levels', 'Training',
+    for leaf in ('Media', 'Movies', 'Mods/bf1942/Archives/bf1942/levels', 'Training',
                  'Mods/bf1942/Settings/Default/Controls',
                  'Mods/bf1942/Settings/Profiles/Default/Controls'):
         directory = PurePosixPath(leaf)
@@ -213,7 +213,7 @@ def complete_base(base, game):
     sign_local(unsigned)
 
 
-def sign_local(unsigned):
+def sign_local(unsigned, apk=None):
     aligned = OUT/'aligned.apk'
     align(unsigned, aligned)
     keystore = Path.home()/'.android/debug.keystore'
@@ -221,7 +221,7 @@ def sign_local(unsigned):
         keystore.parent.mkdir(exist_ok=True)
         run(find_keytool(),'-genkeypair','-keystore',keystore,'-storepass','android','-alias','androiddebugkey',
             '-keypass','android','-dname','CN=Android Debug','-keyalg','RSA','-validity','10000')
-    apk = OUT / 'OpenBF42-Android.apk'
+    apk = apk or OUT / 'OpenBF42-Android.apk'
     signer = ['java','-jar',TOOLS/'lib/apksigner.jar']
     run(*signer,'sign','--ks',keystore,'--ks-key-alias','androiddebugkey',
         '--ks-pass','pass:android','--key-pass','pass:android','--v4-signing-enabled','false','--out',apk,aligned)

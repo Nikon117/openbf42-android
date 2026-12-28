@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "scene.hpp"
+#include "bundle_child_variant.hpp"
 #include "template_child_transform.hpp"
 #include <map>
 namespace bf {
@@ -15,6 +16,14 @@ public:
         if(property=="addtemplate"){
             children.push_back({canonical(arguments)});
             selected=int(children.size()-1);
+            return true;
+        }
+        if(property=="removetemplate"){
+            if(auto member=removeTemplateChild(canonical(arguments),selected,children))placements.remove(*member);
+            return true;
+        }
+        if(property=="setrandomgeometries"){
+            setTemplateChildVariants(originalConsoleArguments(arguments),selected,children);
             return true;
         }
         if(property=="setactivetemplate"){
@@ -47,6 +56,13 @@ public:
             children.erase(children.begin()+member);
         }
         invalid.clear();placements.established.clear();
+        // Both the sound and render catalogue construct the same ordered
+        // effect prototype. Static scene instances use their own chosen names.
+        unsigned ordinal=originalInitialBundleVariantOrdinal;
+        for(auto& child:children)if(child.variants){
+            child.name=originalBundleVariantName(child.name,child.variants,ordinal);
+            child.variants=0;
+        }
     }
 };
 }

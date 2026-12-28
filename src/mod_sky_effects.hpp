@@ -113,7 +113,7 @@ struct ModSkyEffects {
             const auto path=resolveLevelFile(assets,prefix,requested);
             if(assets.contains(path))return assets.text(path);
             return {};
-        },canonical(prefix)+"/init.con",[](const std::string& name){return name;},observe);
+        },canonical(prefix)+"/init.con",[](const std::string& name){return name;},observe,assets.levelScriptMode);
         for(const auto& layer:layers)if(layer.name==cloudName){out.cloud=layer;break;}
         if(out.cloud.height<=0||out.cloud.tiling<=0)out.cloudImage.clear();
         if(simd_length_squared(scene.sunDirection)>0)out.sun=simd_normalize(scene.sunDirection);

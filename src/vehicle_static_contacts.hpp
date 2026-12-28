@@ -26,7 +26,6 @@ class VehicleStaticContacts {
         uint32_t collisionGroups=0;
         const Instance* sceneInstance=nullptr;
         V3 scale={1,1,1};uint64_t poseRevision=0;
-        bool tree=false;
     };
     std::vector<std::unique_ptr<Shape>> shapes;
     // The owning pointers have stable addresses as the scene grows. Keep
@@ -57,6 +56,8 @@ public:
     void removeMeshRoot(ObjectNode&);
     const BinSphereNode* collisionBinaryRoot() const{return binary.root();}
     QuadSphereGrid& collisionQuadGrid(){return quad;}
+    const BinSphereNode* nonCollisionBinaryRoot() const{return otherBinary.root();}
+    QuadSphereGrid& nonCollisionQuadGrid(){return otherQuad;}
     void beginFrame();
     void beginVehicle(){reuse.reset();}
     bool intersectsLine(V3 start,V3 end);

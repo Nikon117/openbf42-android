@@ -30,6 +30,9 @@ struct MeshPart {
     bool defaultShader=false;
     // A distance-faded layer on static scenery (e.g. an interior portal).
     bool textureFade=false;
+    // Only retained by render scenes. The second StandardMesh UV set is
+    // independent of the repeating diffuse texture and TreeMesh sprites.
+    std::vector<V2> lightmapUV;
 };
 struct Triangle {V3 a,b,c;uint16_t material=0;};
 struct Mesh {
@@ -41,11 +44,13 @@ struct Mesh {
 };
 enum class NonfiniteMeshUv { Reject,PreserveOriginal };
 Mesh decodeStandardMesh(const Bytes& bytes,bool omitInvalidUvTriangles=false,
-                        NonfiniteMeshUv nonfiniteUv=NonfiniteMeshUv::Reject);
+                        NonfiniteMeshUv nonfiniteUv=NonfiniteMeshUv::Reject,bool keepLightmapUV=false);
 Mesh decodeTreeMesh(const Bytes& bytes);
 struct Placement {
     std::string name;V3 position={0,0,0},rotation={0,0,0},scale={1,1,1};
     bool hasGeometryScale=false; // An explicit unit scale also replaces the mesh template's scale.
+    bool visible=true; // Object.isVisible affects this placement, never its shared template.
+    unsigned variants=0;
 };
 std::vector<Placement> parsePlacements(const std::string& text);
 M4 transform(V3 position,V3 rotation,V3 scale={1,1,1});
@@ -75,6 +80,11 @@ struct Instance {
     std::optional<SceneTreeSway> treeSway;
     std::optional<BfvForestInstance> bfvForest;
     float textureFadeMaxDistance=0;
+    std::string animatedSkin;
+    // Synthetic placements may supply collision directly. Scripted ones
+    // override these independently from the presence of triangles in a mesh.
+    bool collisionEnabled=true,visible=true;
+    std::string lightmap;
 };
 struct Collider {V3 low,high;std::vector<Triangle> triangles;size_t sceneInstance=SIZE_MAX;};
 struct SceneObject {
@@ -87,6 +97,7 @@ struct SceneObject {
     // These template setters have order-dependent bounds, so a final scalar
     // property map cannot represent the original AreaObject declaration.
     std::vector<std::pair<std::string,std::string>> areaCommands;
+    bool visible=true;
 };
 struct SupplyDepotPlacement {
     std::string name,source;
@@ -121,7 +132,7 @@ struct Scene {
     // A live host can take ownership of static placements that require
     // Armor callbacks via its ordinary object factory.
     static Scene load(Vfs& assets,const std::string& prefix,const Terrain* terrain=nullptr,
-                      std::vector<Placement>* liveStructures=nullptr);
+                      std::vector<Placement>* liveStructures=nullptr,bool lightmaps=false,unsigned* bundleOrdinal=nullptr);
     // Conservative upright capsule against static collision triangles; no full game physics.
     V3 moveCapsule(V3 feet,V3 delta,float radius=0.35f,float height=1.8f) const;
     bool canOccupy(V3 feet,float radius,float height) const;

@@ -22,15 +22,22 @@ class Painter {
     std::vector<Run> runs;
     std::map<std::string,GLuint> images;
     std::map<std::string,MenuFont> fonts;
-    GLuint program=0,vbo=0,quads=0,bound=0,movie=0;
+    GLuint program=0,vbo=0,quads=0,bound=0;
     GLint viewport=-1,origin=-1;
-    std::ifstream video;
-    FrontMovie clipMovie;
-    std::string movieKey;
-    bool binkMovie=false;
-    int frameCount=0,lastFrame=-1;
-    std::vector<uint8_t> yuv,rgb;
-    std::chrono::steady_clock::time_point epoch=std::chrono::steady_clock::now();
+    // A menu can draw multiple videos at once, or draw one video in more
+    // than one rectangle. Keep a playback clock and decoder per active clip.
+    struct Movie {
+        FrontMovie decoder;
+        std::ifstream video;
+        GLuint movie=0;
+        float aspect=1;
+        bool bink=false,drawn=false;
+        int frameCount=0,lastFrame=-1;
+        std::vector<uint8_t> yuv,rgb;
+        std::chrono::steady_clock::time_point epoch;
+    };
+    std::map<std::string,Movie> movies;
+    std::filesystem::path defaultVideo;
     std::optional<Box> lastClip;
     Vfs* files;
     std::string prefix;
@@ -87,58 +94,71 @@ class Painter {
         }catch(const std::exception& e){LOGI("Menu image %s: %s",name.c_str(),e.what());}
         return it->second;
     }
+    GLuint binkFrame(Movie& clip,double age){
+        if(auto img=clip.decoder.frame(age)){
+            if(!clip.movie){
+                clip.movie=upload(*img);
+                clip.aspect=float(img->width)/img->height;
+                LOGI("Decoded movie %u x %u, %.2f s",img->width,img->height,clip.decoder.duration());
+            }else{
+                glBindTexture(GL_TEXTURE_2D,clip.movie);
+                glTexSubImage2D(GL_TEXTURE_2D,0,0,0,img->width,img->height,GL_RGBA,GL_UNSIGNED_BYTE,img->rgba.data());
+            }
+        }
+        return clip.movie;
+    }
+    void openMovie(Movie& clip,const std::string& key,const std::filesystem::path& path){
+        const auto extension=canonical(path.extension().string());
+        clip.bink=extension==".bik";
+        if(clip.bink){
+            if(!clip.decoder.open(path))LOGI("Movie unavailable: %s",clip.decoder.lastError().c_str());
+        }else if(extension==".tga"||extension==".dds"){
+            try{
+                std::ifstream input(path,std::ios::binary|std::ios::ate);
+                const auto size=input.tellg();
+                if(size<=0||size>128*1024*1024)throw std::runtime_error("Invalid menu still size");
+                Bytes bytes(static_cast<size_t>(size));
+                input.seekg(0);
+                if(!input.read(reinterpret_cast<char*>(bytes.data()),size))
+                    throw std::runtime_error("Incomplete menu still");
+                clip.movie=upload(extension==".dds"?decodeDDS(bytes):decodeMenuTGA(bytes));
+            }catch(const std::bad_alloc&){throw;}
+            catch(const std::exception& error){LOGI("Menu still %s: %s",path.c_str(),error.what());}
+        }else if(!path.empty()){
+            clip.video.open(path,std::ios::binary|std::ios::ate);
+            if(clip.video)clip.frameCount=int(clip.video.tellg()/(320*180*3/2));
+        }
+        LOGI("Movie %s -> %s",key.c_str(),path.c_str());
+        clip.epoch=std::chrono::steady_clock::now();
+    }
     GLuint movieFrame(const std::string& stem,const GameModActivation* game){
-        if(game){
-            const auto key=game->mod().id+"/"+stem;
-            if(movieKey!=key){
-                flush();clipMovie.close();video.close();video.clear();
-                if(movie){glDeleteTextures(1,&movie);movie=0;bound=0;}
-                movieKey=key;frameCount=0;lastFrame=-1;
-                auto path=modMedia(*game,stem,true);
-                binkMovie=!path.empty()&&canonical(path.extension().string())==".bik";
-                if(binkMovie){
-                    if(!clipMovie.open(path))LOGI("Movie unavailable: %s",clipMovie.lastError().c_str());
-                }else if(!path.empty()){
-                    video.open(path,std::ios::binary|std::ios::ate);
-                    if(video)frameCount=int(video.tellg()/(320*180*3/2));
-                }
-                LOGI("Movie %s -> %s",key.c_str(),path.c_str());
-                epoch=std::chrono::steady_clock::now();
-            }
-        }
-        if(binkMovie){
-            double age=std::chrono::duration<double>(std::chrono::steady_clock::now()-epoch).count();
-            if(auto img=clipMovie.frame(age)){
-                if(!movie){
-                    movie=upload(*img);
-                    LOGI("Decoded movie %u x %u, %.2f s",img->width,img->height,clipMovie.duration());
-                }else{
-                    glBindTexture(GL_TEXTURE_2D,movie);
-                    glTexSubImage2D(GL_TEXTURE_2D,0,0,0,img->width,img->height,GL_RGBA,GL_UNSIGNED_BYTE,img->rgba.data());
-                }
-            }
-            return movie;
-        }
-        if(!frameCount)return 0;
-        auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-epoch).count();
-        int frame=int(ms/40%frameCount);
-        if(lastFrame==frame)return movie;
-        lastFrame=frame;
+        auto key=(game?game->mod().id:"")+"/"+menuMovieStem(stem);
+        auto [it,fresh]=movies.try_emplace(key);
+        auto& clip=it->second;
+        if(fresh)openMovie(clip,key,game?modMedia(*game,stem,MediaUse::MenuMovie):defaultVideo);
+        if(clip.drawn)return clip.movie;
+        clip.drawn=true;
+        if(clip.bink)return binkFrame(clip,std::chrono::duration<double>(std::chrono::steady_clock::now()-clip.epoch).count());
+        if(!clip.frameCount)return clip.movie;
+        auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-clip.epoch).count();
+        int frame=int(ms/40%clip.frameCount);
+        if(clip.lastFrame==frame)return clip.movie;
+        clip.lastFrame=frame;
         constexpr int size=320*180;
-        yuv.resize(size*3/2);rgb.resize(size*4);
-        video.seekg(frame*yuv.size());
-        video.read(reinterpret_cast<char*>(yuv.data()),yuv.size());
+        clip.yuv.resize(size*3/2);clip.rgb.resize(size*4);
+        clip.video.seekg(frame*clip.yuv.size());
+        if(!clip.video.read(reinterpret_cast<char*>(clip.yuv.data()),clip.yuv.size()))return 0;
         for(int y=0;y<180;y++)for(int x=0;x<320;x++){
             int p=320*y+x,k=160*(y/2)+x/2;
-            int l=298*(yuv[p]-16),u=yuv[size+k]-128,v=yuv[size+size/4+k]-128;
-            rgb[4*p]=std::clamp((l+409*v+128)>>8,0,255);
-            rgb[4*p+1]=std::clamp((l-100*u-208*v+128)>>8,0,255);
-            rgb[4*p+2]=std::clamp((l+516*u+128)>>8,0,255);
-            rgb[4*p+3]=255;
+            int l=298*(clip.yuv[p]-16),u=clip.yuv[size+k]-128,v=clip.yuv[size+size/4+k]-128;
+            clip.rgb[4*p]=std::clamp((l+409*v+128)>>8,0,255);
+            clip.rgb[4*p+1]=std::clamp((l-100*u-208*v+128)>>8,0,255);
+            clip.rgb[4*p+2]=std::clamp((l+516*u+128)>>8,0,255);
+            clip.rgb[4*p+3]=255;
         }
-        if(!movie)movie=upload({320,180,rgb});
-        else{glBindTexture(GL_TEXTURE_2D,movie);glTexSubImage2D(GL_TEXTURE_2D,0,0,0,320,180,GL_RGBA,GL_UNSIGNED_BYTE,rgb.data());}
-        return movie;
+        if(!clip.movie)clip.movie=upload({320,180,clip.rgb});
+        else{glBindTexture(GL_TEXTURE_2D,clip.movie);glTexSubImage2D(GL_TEXTURE_2D,0,0,0,320,180,GL_RGBA,GL_UNSIGNED_BYTE,clip.rgb.data());}
+        return clip.movie;
     }
     static Corners uv(Box u){return {V2{u[0],u[1]},V2{u[2],u[1]},V2{u[2],u[3]},V2{u[0],u[3]}};}
     static Corners corners(Box r){return uv({r[0],r[1],r[0]+r[2],r[1]+r[3]});}
@@ -155,8 +175,7 @@ class Painter {
 public:
     UiViewport ui;
     Painter(Display& d,Vfs& assets,const MenuLexicon& lexicon,const std::filesystem::path& path):
-        video(path,std::ios::binary|std::ios::ate),files(&assets),lex(lexicon),ui(d.w,d.h){
-        if(video)frameCount=int(video.tellg()/(320*180*3/2));
+        defaultVideo(path),files(&assets),lex(lexicon),ui(d.w,d.h){
         program=glCreateProgram();
         auto compile=[&](GLenum type,const char* source){
             auto s=glCreateShader(type);glShaderSource(s,1,&source,nullptr);glCompileShader(s);
@@ -194,7 +213,42 @@ public:
         glVertexAttribPointer(1,4,GL_FLOAT,GL_FALSE,sizeof(Vertex),(void*)16);
         if(level.empty()&&!backdrop){glClearColor(0,0,0,1);glClear(GL_COLOR_BUFFER_BIT);}
     }
-    void end(){clip({});flush();glDisable(GL_BLEND);}
+    void end(){
+        clip({});flush();glDisable(GL_BLEND);
+        // All quads have been submitted. A clip absent from this frame can
+        // now release both its GL texture and its CPU decoder.
+        for(auto it=movies.begin();it!=movies.end();){
+            auto& clip=it->second;
+            if(clip.drawn){clip.drawn=false;++it;continue;}
+            if(clip.movie)glDeleteTextures(1,&clip.movie);
+            it=movies.erase(it);
+        }
+    }
+    bool introHasAudio()const{
+        auto it=movies.find(":intro");
+        return it!=movies.end()&&it->second.decoder.hasAudio();
+    }
+    bool intro(Vfs& assets,const std::filesystem::path& path,double age){
+        auto [it,fresh]=movies.try_emplace(":intro");
+        auto& clip=it->second;
+        if(fresh)openMovie(clip,":intro",path);
+        if(age>=clip.decoder.duration())return false;
+        begin(assets);
+        clip.drawn=true;
+        const GLuint texture=binkFrame(clip,age);
+        if(texture&&clip.decoder.duration()>0){
+            const float h=std::min(ui.height,ui.width/clip.aspect)/ui.scale;
+            const float w=h*clip.aspect;
+            quad(corners({400-w/2,300-h/2,w,h}),{1,1,1,1},uv({0,0,1,1}),texture);
+        }
+        end();
+        return texture&&clip.decoder.duration()>0;
+    }
+    // Called between begin/end, with the same level, archive order and GL
+    // context used by the upcoming HUD. No draw or movie playback is queued.
+    void warmHudImage(const std::string& name){
+        if(!name.empty()&&(name.size()<4||canonical(name.substr(name.size()-4))!=".bik"))image(name);
+    }
     void map(const GameplayMapFrame& map){
         clip(map.clip);
         for(auto& d:map.draws)quad(d.corners,d.rgba,d.uv,image(d.texture,d.repeat));
@@ -210,8 +264,14 @@ public:
             if(d.kind==SpawnMenuDraw::Kind::Texture){
                 auto xy=corners(r);
                 if(d.corners)for(int n=0;n<4;n++)xy[n]=V2{(*d.corners)[n][0],(*d.corners)[n][1]};
-                auto id=front&&front->movies.count(i)?movieFrame(front->movies.at(i),game):0;
-                quad(xy,d.rgba,uv(d.uv),id?id:image(d.texture));
+                // Load/LoadPicture and other variable pictures can refer
+                // directly to an animated Bink texture without a BfBinkNode.
+                const bool direct=front&&d.texture.size()>=4&&canonical(d.texture.substr(d.texture.size()-4))==".bik";
+                auto id=front&&front->movies.count(i)?movieFrame(front->movies.at(i),game):
+                        direct?movieFrame(d.texture,game):0;
+                if(id)quad(xy,d.rgba,uv(d.uv),id);
+                else if(!direct&&(!d.texture.empty()||!front||!front->movies.count(i)))
+                    quad(xy,d.rgba,uv(d.uv),image(d.texture));
             }else{
                 auto [it,added]=fonts.try_emplace(d.font);
                 auto& font=it->second;

@@ -7,7 +7,7 @@
 <p align="center">
   <a href="docs/build.md"><strong>Build</strong></a> ·
   <a href="docs/mods.md">Mods</a> ·
-  <a href="https://github.com/Nikon117/openbf42-android/releases/tag/v1.0.1">v1.0.1</a> ·
+  <a href="https://github.com/Nikon117/openbf42-android/releases/tag/v1.0.2">v1.0.2</a> ·
   <a href="docs/zh-CN.md">简体中文</a>
 </p>
 
@@ -29,11 +29,13 @@ Use **Edit layout** to customize the controls for infantry, ground vehicles, fix
 
 ## Maps, mods and bots
 
-Both official expansions and [ten community mods](docs/mods.md#tested-games-and-mods) have been tested on selected maps. [FHSW 0.81](docs/mods.md#fhsw-single-player-support) has dedicated single-player support for vehicle crews, weapons and navigation.
+Both official expansions and [community mods](docs/mods.md#tested-games-and-mods) have been tested on selected maps. [FHSW 0.81](docs/mods.md#fhsw-single-player-support) has dedicated single-player support for vehicle crews, weapons and navigation.
 
 To [install a mod](docs/mods.md), copy its folder next to `bf1942` in `Android/data/org.openbf42.mobile/files/OpenBF42/Mods/`. Restart the game and select **Custom Game → Activate**.
 
 [BFNav](src/bfnav) guides bots on land, at sea and in the air. You can play local co-op with bots. **Online multiplayer is untested.** The app does not request internet access.
+
+If you run into a problem, please [open an issue](https://github.com/Nikon117/openbf42-android/issues).
 
 ---
 

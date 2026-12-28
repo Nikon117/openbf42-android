@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "scene.hpp"
+#include "bundle_child_variant.hpp"
+#include "geometry_reference.hpp"
+#include "ppc_numeric.hpp"
 #include "bfv_forest.hpp"
 #include "tree_mesh_stream.hpp"
 #include "tree_sway_commands.hpp"
@@ -31,7 +34,7 @@ static void collisionTriangles(Mesh& mesh) {
     for(const auto& face:data.faces)mesh.collision.push_back({data.vertices[face.vertices[0]].position,
         data.vertices[face.vertices[1]].position,data.vertices[face.vertices[2]].position,face.material});
 }
-Mesh decodeStandardMesh(const Bytes& bytes,bool omitInvalidUvTriangles,NonfiniteMeshUv nonfiniteUv) {
+Mesh decodeStandardMesh(const Bytes& bytes,bool omitInvalidUvTriangles,NonfiniteMeshUv nonfiniteUv,bool keepLightmapUV) {
     Reader r{bytes};auto version=r.u32();demand(version==9||version==10,"Unsupported StandardMesh version");
     r.u32();Mesh result;result.bounds.minimum=vec(r);result.bounds.maximum=vec(r);if(version==10)r.skip(1);
     auto collisions=r.count(16);
@@ -41,7 +44,10 @@ Mesh decodeStandardMesh(const Bytes& bytes,bool omitInvalidUvTriangles,Nonfinite
         demand(r.p==end,"Unconsumed collision section data");
     }
     collisionTriangles(result);
-    auto lods=r.count(32);demand(lods>0,"No StandardMesh LOD");auto materials=r.count(1024);
+    auto lods=r.count(32);auto materials=r.count(1024);
+    // Collision-only helpers have no render LOD or material table. Their
+    // validated faces still take part in contact and projectile queries.
+    demand(lods>0||(materials==0&&!result.collision.empty()),"No StandardMesh LOD");
     struct Header {std::string name;uint32_t type,stride,nv,ni;};std::vector<Header> headers;
     for(uint32_t i=0;i<materials;++i){Header h;h.name=r.string();r.skip(12);h.type=r.u32();r.u32();h.stride=r.u32();h.nv=r.count(65536);h.ni=r.count(3000000);r.u32();
         demand((h.type==4||h.type==5) && (h.stride==32||h.stride==40),"Unsupported mesh vertex layout");headers.push_back(h);}
@@ -52,7 +58,15 @@ Mesh decodeStandardMesh(const Bytes& bytes,bool omitInvalidUvTriangles,Nonfinite
                 if(!omitInvalidUvTriangles&&nonfiniteUv==NonfiniteMeshUv::Reject)v.uv[axis]=r.f32();
                 else {uint32_t bits=r.u32();float value;std::memcpy(&value,&bits,4);v.uv[axis]=value;}
             }
-            r.skip(h.stride-32);part.vertices.push_back(v);}
+            if(h.stride==40&&keepLightmapUV){
+                V2 second{};
+                for(int k=0;k<2;++k){
+                    auto bits=r.u32();float value;std::memcpy(&value,&bits,4);
+                    second[k]=std::isfinite(value)?std::clamp(value,0.f,1.f):0.f;
+                }
+                part.lightmapUV.push_back(second);
+            }else r.skip(h.stride-32);
+            part.vertices.push_back(v);}
         std::vector<uint32_t> values;for(uint32_t j=0;j<h.ni;++j){auto ix=r.u16();demand(ix<h.nv,"Render index out of range");values.push_back(ix);}
         if(h.type==4){demand(h.ni%3==0,"Triangle list is incomplete");part.indices=std::move(values);}
         else for(size_t j=2;j<values.size();++j){auto a=values[j-2],b=values[j-1],c=values[j];if(a!=b&&b!=c&&a!=c){if(j&1)std::swap(a,b);part.indices.insert(part.indices.end(),{a,b,c});}}
@@ -108,19 +122,39 @@ static std::vector<std::pair<std::string,std::string>> commands(const std::strin
         result.emplace_back(cmd,args);if(sourceLines)sourceLines->push_back(lineNumber);
     }return result;
 }
+static void appendPlacementCommand(std::vector<Placement>& result,const std::string& cmd,std::string args){
+    if(cmd=="object.create")result.push_back({canonical(args)});
+    else if(!result.empty()){
+        if(cmd=="object.isvisible"||cmd=="object.setisvisible")
+            result.back().visible=OriginalConsoleBoolArgument{}.extract(args);
+        if(cmd=="object.absoluteposition"||cmd=="object.setabsoluteposition")result.back().position=originalConsoleVector3(args);
+        if(cmd=="object.rotation"||cmd=="object.setrotation"){
+            // Legacy editors can export undefined Euler angles at a pole
+            // as MSVC NaN literals. Keep the other authored components.
+            if(args.find('#')!=std::string::npos){
+                size_t first=0;
+                while(first<args.size()){
+                    auto end=args.find('/',first);
+                    auto field=canonical(args.substr(first,end-first));
+                    if(field=="1.#qnan"||field=="-1.#qnan"||field=="1.#ind"||field=="-1.#ind"){
+                        args.replace(first,end-first,"0");end=first+1;
+                    }
+                    if(end==std::string::npos)break;
+                    first=end+1;
+                }
+            }
+            result.back().rotation=originalConsoleVector3(args);
+        }
+        if(cmd=="object.geometry.scale"||cmd=="object.geometry.setscale"){
+            result.back().scale=originalGeometryScale(args,"Object.geometry.scale");
+            result.back().hasGeometryScale=true;
+        }
+    }
+}
 std::vector<Placement> parsePlacements(const std::string& text){
     std::vector<Placement> result;
-    for(auto& [cmd,args]:commands(text)){
-        if(cmd=="object.create")result.push_back({canonical(args)});
-        else if(!result.empty()){
-            if(cmd=="object.absoluteposition")result.back().position=originalConsoleVector3(args);
-            if(cmd=="object.rotation")result.back().rotation=originalConsoleVector3(args);
-            if(cmd=="object.geometry.scale"){
-                result.back().scale=originalGeometryScale(args,"Object.geometry.scale");
-                result.back().hasGeometryScale=true;
-            }
-        }
-    }return result;
+    for(auto& [cmd,args]:commands(text))appendPlacementCommand(result,cmd,std::move(args));
+    return result;
 }
 M4 transform(V3 p,V3 rot,V3 scale) {
     const float k=3.141592653589793f/180;rot*=k;
@@ -141,18 +175,73 @@ M4 placementTransform(V3 p,V3 angles,V3 scale) {
     for(unsigned i=0;i<3;++i)result.columns[i].xyz=r.columns[i]*scale[i];
     result.columns[3].xyz=p;return result;
 }
+// A static collision owner can be a meshless Bundle. The object engine
+// asks its LOD selector for geometry. The flat scenery grids instead store
+// one entry per mesh, so resolve that same choice once during placement.
+// Only the selected mesh represents the owner; furniture remains independent.
+static Instance* sceneryLodCollider(Scene& scene,size_t owner,size_t firstMesh){
+    const auto count=scene.objects.size()-owner;
+    if(count<2||firstMesh==scene.instances.size())return nullptr;
+    // Common case: first child is an LOD with its own mesh-bearing level 0.
+    // Scene::load appends parents before children and retains only level 0.
+    if(count>=3&&scene.objects[owner+1].type=="lodobject"&&
+       scene.objects[owner+2].parent==int(owner+1)&&scene.instances[firstMesh].sceneObject==owner+2)
+        return &scene.instances[firstMesh];
+
+    // For nested selectors use the same traversal as live objects. At this
+    // point the owner's subtree extends exactly to the end of both arrays.
+    std::vector<ObjectNode> nodes(count);
+    std::vector<ObjectNode*> last(count);
+    std::vector<ObjectLod> lods(count);
+    for(size_t i=0;i<count;++i){
+        const auto& src=scene.objects[owner+i];
+        auto& node=nodes[i];
+        if(src.type=="playercontrolobject")node.templateClass=playerControlTemplateClass;
+        if(src.type=="lodobject"&&i+1<count&&scene.objects[owner+i+1].parent==int(owner+i)){
+            auto& lod=lods[i];
+            node.templateClass=lodObjectTemplateClass;
+            node.lod=&lod;
+            if(auto s=src.properties.find("lodselector");s!=src.properties.end()){
+                auto type=scene.lodSelectorClasses.find(canonical(s->second));
+                if(type!=scene.lodSelectorClasses.end())lod.selectorClass=type->second;
+            }
+            // Only the highest-detail alternative is retained in Scene.
+            lod.relativeLevel=[](const ObjectNode&){return 0u;};
+        }
+        if(i==0)continue;
+        const size_t parent=size_t(src.parent)-owner;
+        auto& up=nodes.at(parent);
+        node.parent=&up;
+        up.flags|=0x01000000;
+        if(last[parent])last[parent]->sibling=&node;
+        else up.firstChild=&node;
+        last[parent]=&node;
+        if(up.lod)up.lod->children.push_back(&node);
+    }
+    // objectQueryGeometry only needs identity, not a second mesh decode.
+    std::vector<GeometryBinding> bindings(scene.instances.size()-firstMesh);
+    for(size_t i=0;i<bindings.size();++i)
+        nodes.at(scene.instances[firstMesh+i].sceneObject-owner).geometry=&bindings[i];
+    CollisionTraversalContext context;
+    auto* selected=objectQueryGeometry(nodes.front(),context);
+    return selected?&scene.instances[firstMesh+size_t(selected-bindings.data())]:nullptr;
+}
+
 Scene Scene::load(Vfs& assets,const std::string& prefix,const Terrain* terrain,
-                  std::vector<Placement>* liveStructures) {
+                  std::vector<Placement>* liveStructures,bool lightmaps,unsigned* bundleOrdinal) {
+    unsigned localOrdinal=originalInitialBundleVariantOrdinal;
+    auto& ordinal=bundleOrdinal?*bundleOrdinal:localOrdinal;
     struct Geometry {
         std::string type,file;V3 scale={1,1,1};
         float textureFadeMaxDistance=0;
         TreeSwaySettings sway;
+        std::string skin;
     };
     // This is the rendered scenery projection. Its private stream uses the engine's
     // generator without advancing either a hosted game or a remote content replay.
     uint32_t renderRandom=originalEngineRandomSeed;
     const auto treeUniform=[&]{return originalEngineUniform(renderRandom);};
-    OriginalConsoleBoolArgument swayEnable,rendererSwayEnable;
+    OriginalConsoleBoolArgument swayEnable,rendererSwayEnable,collisionEnable,createInvisible;
     struct Template {std::string type,geometry;std::vector<Placement> children;uint32_t collisionGroups=0;float obstacleDamage=5;std::optional<SupplyDepotDefinition> supply;std::string source;bool hasArmor=false;
         std::map<std::string,std::string> properties;std::vector<std::string> soundScripts;
         std::vector<std::pair<std::string,std::string>> areaCommands;};
@@ -184,6 +273,7 @@ Scene Scene::load(Vfs& assets,const std::string& prefix,const Terrain* terrain,
             }
             else if(cmd=="geometrytemplate.active"){activeGeo=canonical(args);if(!geometry.count(activeGeo))activeGeo.clear();}
             else if(!activeGeo.empty() && cmd=="geometrytemplate.file"&&!args.empty())geometry[activeGeo].file=canonical(args);
+            else if(!activeGeo.empty()&&cmd=="geometrytemplate.setskin")geometry[activeGeo].skin=canonical(args);
             else if(!activeGeo.empty() && cmd=="geometrytemplate.scale")geometry[activeGeo].scale=originalGeometryTemplateScale(args);
             else if(!activeGeo.empty() && cmd=="geometrytemplate.texturefademaxdist"){
                 float distance=0;
@@ -199,8 +289,13 @@ Scene Scene::load(Vfs& assets,const std::string& prefix,const Terrain* terrain,
             else if(!activeObj.empty()) {
                 auto& object=objects[activeObj];
                 if(cmd.rfind("objecttemplate.",0)==0) {
-                    const auto property=cmd.substr(15);object.properties[property]=args;
-                    if(property=="loadsoundscript")object.soundScripts.push_back(originalSoundScriptPath(name,args));
+                    auto property=cmd.substr(15);
+                    if(property=="sethascollisionphysics")property="hascollisionphysics";
+                    if(property=="hascollisionphysics"||property=="createinvisible"){
+                        auto& flag=property=="hascollisionphysics"?collisionEnable:createInvisible;
+                        if(!args.empty())object.properties[property]=flag.extract(args)?"1":"0";
+                    }else object.properties[property]=args;
+                    if(property=="loadsoundscript")object.soundScripts.push_back(objectSoundScriptPath(assets,name,args));
                     if(property=="addlinepoint"||property=="triggerradius")object.areaCommands.emplace_back(property,args);
                 }
                 if(object.supply&&cmd.rfind("objecttemplate.",0)==0)object.supply->command(cmd.substr(15),args);
@@ -213,6 +308,10 @@ Scene Scene::load(Vfs& assets,const std::string& prefix,const Terrain* terrain,
                 else if(cmd=="objecttemplate.addtemplate"){
                     object.children.push_back({canonical(args)});
                     activeMember=int(object.children.size())-1;
+                }else if(cmd=="objecttemplate.setrandomgeometries"){
+                    setTemplateChildVariants(originalConsoleArguments(args),activeMember,object.children);
+                }else if(cmd=="objecttemplate.removetemplate"){
+                    removeTemplateChild(canonical(args),activeMember,object.children);
                 }else if(cmd=="objecttemplate.setactivetemplate"){
                     selectTemplateChild(originalConsoleArguments(args),activeMember,object.children.size());
                 }else if(cmd=="objecttemplate.setposition"||cmd=="objecttemplate.setrotation"){
@@ -225,6 +324,19 @@ Scene Scene::load(Vfs& assets,const std::string& prefix,const Terrain* terrain,
             }
     };
     std::string levelGeometry,levelObject;
+    const auto lightmapRoot=prefix+"/objectlightmaps/";
+    auto lightmapPath=[&](const std::string& geometry,const M4& transform){
+        // Match the geometry declaration and the original source transform,
+        // before any animation. Coordinates are truncated toward zero.
+        const auto p=transform.columns[3];
+        const auto base=lightmapRoot+geometry+"_"+std::to_string(originalPpcFctiwz(p.x))+"-"+
+                        std::to_string(originalPpcFctiwz(p.y))+"-"+std::to_string(originalPpcFctiwz(p.z));
+        for(auto& name:{base,"texture/objectlightmaps/"+geometry})
+            for(auto ext:{".dds",".tga"})if(assets.contains(name+ext))return name+ext;
+        return std::string{};
+    };
+    std::vector<Placement> startupPlacements,placements;
+    bool readingStatics=false;
     AiStartupConsole console([&](const std::string& name)->std::optional<std::string>{
         if(!assets.contains(name))return {};
         return assets.text(name);
@@ -233,6 +345,11 @@ Scene Scene::load(Vfs& assets,const std::string& prefix,const Terrain* terrain,
         const auto key=canonical(command.name);
         if(key=="treerenderer.swayenable"||key=="treerenderer.setswayenable"){
             if(command.args.size()==1)scene.treeSwayEnabled=rendererSwayEnable.extract(command.args[0]);
+        }else if(key.rfind("object.",0)==0){
+            // Init.con can execute additional placement scripts alongside
+            // StaticObjects.con (compiled surfaces, sound areas, etc.).
+            const auto args=command.args.size()==1?command.args.front():levelCommandArguments(command.args);
+            if(!args.empty())appendPlacementCommand(readingStatics?placements:startupPlacements,key,args);
         }else if(key=="environmentsound.load"){
             if(command.args.size()==1)scene.environmentSoundScripts.push_back(canonical(
                 (std::filesystem::path(name).parent_path()/command.args.front()).lexically_normal().generic_string()));
@@ -258,7 +375,7 @@ Scene Scene::load(Vfs& assets,const std::string& prefix,const Terrain* terrain,
     console.projectCommand=treeRendererSetting;
     if(!prefix.empty()&&assets.contains("bf1942/game/init.con"))console.run({"bf1942/game/init.con"});
     console.projectCommand=[&](const std::string& key){
-        return treeRendererSetting(key)||key=="environmentsound.load"||key.rfind("objecttemplate.",0)==0||
+        return treeRendererSetting(key)||key=="environmentsound.load"||key.rfind("object.",0)==0||key.rfind("objecttemplate.",0)==0||
             key.rfind("geometrytemplate.",0)==0||key.rfind("lodselectortemplate.",0)==0;
     };
     runLevelObjectScripts(assets,prefix,console);
@@ -278,23 +395,44 @@ Scene Scene::load(Vfs& assets,const std::string& prefix,const Terrain* terrain,
         TemplateMaskConsole::Scope scope(masks);
         if(!console.run({name}))throw std::runtime_error("Cannot read scenery script: "+name);
     }
+    readingStatics=true;
+    console.projectCommand=[](const std::string& key){
+        return key.rfind("object.",0)==0||key=="environmentsound.load"||key.rfind("objecttemplate.",0)==0||
+               key.rfind("geometrytemplate.",0)==0||key.rfind("lodselectortemplate.",0)==0;
+    };
+    runLevelStaticObjects(assets,prefix,console);
     for(const auto& d:console.diagnostics)scene.scriptDiagnostics.push_back(
         d.source.file+":"+std::to_string(d.source.line)+": "+d.message);
+    std::set<std::string> unresolvedGeometry;
     for(const auto& [name,object]:objects){
+        if(!object.geometry.empty()&&!geometry.count(object.geometry)&&unresolvedGeometry.insert(object.geometry).second){
+            if(auto file=implicitStandardMeshFile(assets,prefix,object.geometry))
+                geometry.emplace(object.geometry,Geometry{"standardmesh",*file});
+        }
         auto& hierarchy=scene.aiHierarchy[name];hierarchy.type=object.type;
         const auto found=object.properties.find("aitemplate");
         if(found!=object.properties.end())hierarchy.aiTemplate=found->second;
         for(const auto& child:object.children)hierarchy.children.push_back(child.name);
     }
-    // Open-water maps can be composed entirely of spawned objects.
-    const auto statics=prefix+"/staticobjects.con";
-    auto placements=assets.contains(statics)?parsePlacements(assets.text(statics)):std::vector<Placement>{};
+    // Leave existing static object identities stable when the level adds
+    // independent placements during initialization.
+    for(auto& item:startupPlacements){
+        const auto it=objects.find(item.name);
+        if(it!=objects.end()){
+            auto g=geometry.find(it->second.geometry);
+            // Terrain already owns this explicitly created patch surface.
+            if(g!=geometry.end()&&g->second.type=="patchterrain")continue;
+        }
+        placements.push_back(std::move(item));
+    }
     scene.placementCount=placements.size();
     std::set<std::string> failed;
     uint64_t nextObjectId=1;
-    std::function<void(const Placement&,int,int,uint64_t,bool)> add;
-    add=[&](const Placement& placement,int parentIndex,int depth,uint64_t rootId,bool ancestorHasArmor) {
-        const auto& name=placement.name;
+    std::function<void(const Placement&,int,int,uint64_t,bool,bool)> add;
+    add=[&](const Placement& placement,int parentIndex,int depth,uint64_t rootId,bool ancestorHasArmor,bool parentVisible) {
+        const bool visible=parentVisible&&placement.visible;
+        const auto expanded=placement.variants?originalBundleVariantName(placement.name,placement.variants,ordinal):std::string{};
+        const auto& name=placement.variants?expanded:placement.name;
         demand(depth<32,"Object template nesting exceeds limit");
         if(invalidTemplates.count(name)){++scene.skipped[invalidTemplates.at(name)];return;}
         auto it=objects.find(name);
@@ -305,14 +443,20 @@ Scene Scene::load(Vfs& assets,const std::string& prefix,const Terrain* terrain,
         const M4 relative=placementTransform(placement.position,placement.rotation);
         const M4 parent=parentIndex<0?relative:originalMatrixMultiply(relative,scene.objects.at(parentIndex).world);
         const size_t objectIndex=scene.objects.size();
-        scene.objects.push_back({name,object.type,object.source,objectId,rootId,parentIndex,relative,parent,object.properties,object.soundScripts,object.areaCommands});
+        const size_t firstMesh=scene.instances.size();
+        const auto enabled=[&](const char* key){
+            auto it=object.properties.find(key);
+            return it!=object.properties.end()&&it->second=="1";
+        };
+        const bool collision=enabled("hascollisionphysics");
+        scene.objects.push_back({name,object.type,object.source,objectId,rootId,parentIndex,relative,parent,object.properties,object.soundScripts,object.areaCommands,visible});
         ancestorHasArmor|=object.hasArmor;
         if(object.supply)scene.supplies.push_back({name,object.source,*object.supply,parent,objectId,rootId,ancestorHasArmor});
         if(!object.geometry.empty()) {
             auto g=geometry.find(object.geometry);
             if(g==geometry.end()){++scene.skipped["geometry: "+object.geometry];}
             else if(invalidTemplates.count(object.geometry)){++scene.skipped[invalidTemplates.at(object.geometry)];}
-            else if(g->second.type!="standardmesh" && g->second.type!="treemesh"){++scene.skipped["type "+g->second.type+": "+object.geometry];}
+            else if(g->second.type!="standardmesh" && g->second.type!="treemesh" && g->second.type!="animatedmesh"){++scene.skipped["type "+g->second.type+": "+object.geometry];}
             else {
                 bool tree=g->second.type=="treemesh";
                 auto meshName=resolveGeometryFile(assets,prefix,g->second.file,tree);
@@ -324,7 +468,7 @@ Scene Scene::load(Vfs& assets,const std::string& prefix,const Terrain* terrain,
                         // retain those bits and triangles without changing the
                         // finite position/normal/bounds or index checks.
                         auto mesh=tree?decodeTreeMesh(assets.read(meshName)):
-                            decodeStandardMesh(assets.read(meshName),false,NonfiniteMeshUv::PreserveOriginal);
+                            decodeStandardMesh(assets.read(meshName),false,NonfiniteMeshUv::PreserveOriginal,lightmaps);
                         auto rsName=meshName.substr(0,meshName.size()-3)+".rs";
                         std::string rs=assets.contains(rsName)?assets.text(rsName):"";
                         if(tree)for(auto& part:mesh.parts)part.texture=levelTextures.resolve(assets,part.texture);
@@ -335,7 +479,18 @@ Scene Scene::load(Vfs& assets,const std::string& prefix,const Terrain* terrain,
                 if(scene.meshes.count(meshName)){
                     const V3 scale=placement.hasGeometryScale?placement.scale:g->second.scale;
                     scene.instances.push_back({meshName,parent*transform(V3{0,0,0},V3{0,0,0},scale),name,bool(object.collisionGroups&4),object.type,objectId,rootId,object.obstacleDamage,objectIndex,scale,false,0,object.collisionGroups,g->second.scale});
-                    scene.instances.back().textureFadeMaxDistance=g->second.textureFadeMaxDistance;
+                    auto& instance=scene.instances.back();
+                    // A visible mesh and a dedicated collision proxy often
+                    // overlap. The template owns the two flags independently.
+                    instance.collisionEnabled=collision;
+                    instance.visible=visible&&!enabled("createinvisible");
+                    if(lightmaps&&instance.visible&&g->second.type=="standardmesh"){
+                        const auto& mesh=scene.meshes.at(meshName);
+                        if(std::any_of(mesh.parts.begin(),mesh.parts.end(),[](const MeshPart& p){return !p.lightmapUV.empty();}))
+                            instance.lightmap=lightmapPath(object.geometry,parent);
+                    }
+                    instance.textureFadeMaxDistance=g->second.textureFadeMaxDistance;
+                    if(g->second.type=="animatedmesh")scene.instances.back().animatedSkin=g->second.skin;
                     if(tree){
                         const auto phases=originalTreeSwayPhases(treeUniform);
                         if(g->second.sway.enabled)scene.instances.back().treeSway=SceneTreeSway{g->second.sway,phases};
@@ -344,7 +499,18 @@ Scene Scene::load(Vfs& assets,const std::string& prefix,const Terrain* terrain,
             }
         }
         size_t n=object.type=="lodobject"?std::min<size_t>(1,object.children.size()):object.children.size();
-        for(size_t i=0;i<n;++i)add(object.children[i],int(objectIndex),depth+1,rootId,ancestorHasArmor);
+        for(size_t i=0;i<n;++i)add(object.children[i],int(objectIndex),depth+1,rootId,ancestorHasArmor,visible);
+        if(collision&&object.geometry.empty()&&n){
+            if(auto* proxy=sceneryLodCollider(scene,objectIndex,firstMesh)){
+                const auto& child=scene.objects[proxy->sceneObject];
+                // An explicit switch on the mesh takes precedence.
+                if(!child.properties.count("hascollisionphysics")){
+                    proxy->collisionEnabled=true;
+                    proxy->collisionGroups|=object.collisionGroups;
+                    proxy->ladder=(proxy->collisionGroups&4)!=0;
+                }
+            }
+        }
     };
     // StaticObjects can contain a real damageable controller. Its
     // descendant depots must follow the same live Armor as its mesh.
@@ -371,7 +537,7 @@ Scene Scene::load(Vfs& assets,const std::string& prefix,const Terrain* terrain,
     };
     for(const auto& p:placements){
         if(liveStructures&&classify(classify,p.name,0).live)liveStructures->push_back(p);
-        else add(p,-1,0,0,false);
+        else add(p,-1,0,0,false,true);
     }
     if(assets.contains(prefix+"/growth/overgrowth.wst")){
         std::optional<Terrain> ownedTerrain;
@@ -390,7 +556,7 @@ Scene Scene::load(Vfs& assets,const std::string& prefix,const Terrain* terrain,
         });
     }
     for(size_t index=0;index<scene.instances.size();++index) {
-        auto& inst=scene.instances[index];
+        auto& inst=scene.instances[index];if(!inst.collisionEnabled)continue;
         auto& mesh=scene.meshes.at(inst.mesh);if(mesh.collision.empty())continue;
         Collider c;c.sceneInstance=index;c.low={INFINITY,INFINITY,INFINITY};c.high={-INFINITY,-INFINITY,-INFINITY};
         for(auto& t:mesh.collision){Triangle world{point(inst.matrix,t.a),point(inst.matrix,t.b),point(inst.matrix,t.c),t.material};c.triangles.push_back(world);for(auto v:{world.a,world.b,world.c}){c.low=simd_min(c.low,v);c.high=simd_max(c.high,v);}}

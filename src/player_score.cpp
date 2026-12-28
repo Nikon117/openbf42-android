@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "player_score.hpp"
+#include "ai_startup.hpp"
+#include <iostream>
 #include "binary.hpp"
 #include <algorithm>
 #include <cmath>
@@ -15,27 +17,64 @@ std::string placePicture(int rank,int team){
     return std::string("Debriefing/medals/")+(team==1?"axis":"allied")+"_XL_"+names[rank-1]+"_32x32.tga";
 }
 }
-void PlayerScoreWeights::applyScript(const std::string& script,const std::string& source){
-    std::istringstream lines(script);std::string line;unsigned number=0;bool comment=false;
-    while(std::getline(lines,line)){
-        ++number;std::istringstream in(line);std::string cmd;in>>cmd;cmd=canonical(cmd);
-        if(cmd=="beginrem"){comment=true;continue;}if(cmd=="endrem"){comment=false;continue;}if(comment||cmd.empty()||cmd=="rem")continue;
-        const auto where=source+":"+std::to_string(number);
-        demand(cmd.rfind("scoremanager.",0)==0,("Unsupported score script command at "+where+": "+cmd).c_str());cmd=cmd.substr(13);
-        if(cmd.rfind("set",0)==0)cmd=cmd.substr(3);
-        int32_t* value=nullptr;
-        if(cmd=="death")value=&death;else if(cmd=="kill")value=&kill;else if(cmd=="tk")value=&teamKill;else if(cmd=="capture")value=&flagCapture;
-        else if(cmd=="attack")value=&attack;else if(cmd=="defence")value=&defence;else if(cmd=="objective")value=&objective;else if(cmd=="objectivetk")value=&objectiveTeamKill;
-        demand(value,("Unsupported score property at "+where+": "+cmd).c_str());
-        int32_t parsed;std::string extra;demand(bool(in>>parsed)&&!(in>>extra),("Unsupported score integer at "+where).c_str());*value=parsed;
+AiStartupCommandResult PlayerScoreWeights::dispatch(const AiStartupCommand& command){
+    auto& out=*this;
+    auto key=canonical(command.name);
+    if(key.rfind("scoremanager.",0)!=0)return {};
+    key.erase(0,13);
+    if(key.rfind("set",0)==0)key.erase(0,3);
+    int32_t* field=nullptr;
+    if(key=="death")field=&out.death;
+    else if(key=="kill")field=&out.kill;
+    else if(key=="tk")field=&out.teamKill;
+    else if(key=="capture")field=&out.flagCapture;
+    else if(key=="attack")field=&out.attack;
+    else if(key=="defence")field=&out.defence;
+    else if(key=="objective")field=&out.objective;
+    else if(key=="objectivetk")field=&out.objectiveTeamKill;
+    if(!field)return {AiStartupCommandStatus::Rejected,"Unsupported score property "+key};
+    if(command.args.size()!=1)return {AiStartupCommandStatus::Rejected,"Score weight requires one integer"};
+    std::istringstream in(command.args.front());
+    int32_t value;std::string trailing;
+    if(!(in>>value)||in>>trailing)return {AiStartupCommandStatus::Rejected,"Invalid score integer"};
+    *field=value;
+    return {AiStartupCommandStatus::Applied,{}};
+}
+namespace {
+void runScores(PlayerScoreWeights& out,const std::string& source,const LevelScriptContext& context,AiStartupConsole::Reader read){
+    AiStartupConsole console(std::move(read),[&](const auto& command){return out.dispatch(command);});
+    console.relativePaths=true;
+    console.constant=originalAiStartupConstant;
+    console.readProperty=[&](const auto& key){return context.readProperty(key);};
+    demand(console.run({source}),("Missing score settings: "+source).c_str());
+    for(const auto& diag:console.diagnostics){
+        const auto message=diag.source.file+":"+std::to_string(diag.source.line)+": "+diag.message;
+        if(!diag.originalError)throw std::runtime_error(message);
+        std::clog<<"Score console: "<<message<<'\n';
     }
-    demand(!comment,("Unterminated score script comment: "+source).c_str());
+}
+}
+void PlayerScoreWeights::applyScript(const std::string& script,const std::string& source){
+    const auto root=AiStartupConsole::resolveRunPath(source,true,"");
+    runScores(*this,source,LevelScriptContext{},[&](const auto& path)->std::optional<std::string>{
+        if(path==root)return script;
+        return {};
+    });
 }
 PlayerScoreWeights PlayerScoreWeights::load(Vfs& v,int mode){
     PlayerScoreWeights out;const std::string ordinary="bf1942/game/scoremanagersettings.con";
     std::string path=mode==3?"bf1942/game/scoremanagersettingstdm.con":mode==1?"bf1942/game/scoremanagersettingsctf.con":ordinary;
     if(!v.contains(path))path=ordinary;
-    if(v.contains(path))out.applyScript(v.text(path),path);
+    if(v.contains(path)){
+        auto context=v.levelScriptMode;
+        // The regular score file is shared by Conquest, Coop and Objective.
+        // File selection must not turn their gameplay-mode query into CQ.
+        if(mode==1||mode==3)context.gameplay=mode;
+        runScores(out,path,context,[&](const auto& file)->std::optional<std::string>{
+            if(v.contains(file))return v.text(file);
+            return {};
+        });
+    }
     return out;
 }
 PlayerScoreRecord* PlayerScoreState::player(int id){for(auto& p:players_)if(p.id==id)return &p;return nullptr;}

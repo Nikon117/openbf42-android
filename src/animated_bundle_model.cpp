@@ -30,50 +30,55 @@ std::vector<Command> commands(const std::string& text) {
 }
 std::vector<std::string> words(const std::string& text){std::istringstream in(text);std::string word;std::vector<std::string> out;while(in>>word)out.push_back(word);return out;}
 }
-SoldierVisualPart resolveSoldierChildVisual(Vfs& assets,SoldierVisualPart out) {
-    std::string source;auto requested=canonical(out.name);
-    // A soldier's ordered declaration file can redefine a shared head name.
-    // Prefer that actual source; unrelated archetypes are not a global merge.
-    auto declares=[&](const std::string& path) {
-        for(const auto& c:commands(assets.text(path)))if(c.key=="objecttemplate.create") {
-            const auto w=words(c.args);if(w.size()==2&&canonical(w[1])==requested)return true;
-        }
-        return false;
-    };
-    if(!out.source.empty()&&assets.contains(out.source)&&declares(out.source))source=out.source;
-    if(source.empty())for(const auto& path:assets.names())if(path.rfind("objects/",0)==0&&std::filesystem::path(path).filename()=="objects.con")
-        for(const auto& command:commands(assets.text(path)))if(command.key=="objecttemplate.create") {
-            auto w=words(command.args);if(w.size()!=2||canonical(w[1])!=requested)continue;
-            demand(source.empty(),"Ambiguous AnimatedBundle declaration");source=path;
-        }
-    demand(!source.empty(),"Missing AnimatedBundle declaration");std::string active,geometry;
+SoldierVisualPart resolveSoldierChildVisual(Vfs& assets,SoldierVisualPart out,const SoldierRigResources* rig) {
+    const auto requested=canonical(out.name);
+    // Resolve from the declarations actually executed for this mount. A local
+    // definition takes precedence for a shared head name. When it is absent
+    // (or commented out), ObjectTemplate uses the first registered provider.
+    const auto sources=rig&&rig->sources?rig->sources:soldierObjectSources(assets);
+    const auto it=sources->declarations.find(requested);
+    demand(it!=sources->declarations.end()&&!it->second.empty(),
+        ("Missing AnimatedBundle declaration: "+requested).c_str());
+    const auto& paths=it->second;
+    const auto local=std::find(paths.begin(),paths.end(),canonical(out.source));
+    const std::string& source=local==paths.end()?paths.front():*local;
+    std::string active,geometry;
     for(const auto& command:commands(assets.text(source))) {
         auto w=words(command.args);if(command.key=="objecttemplate.create"){demand(w.size()==2,"Invalid object declaration");active=canonical(w[1]);if(active==requested)out.type=canonical(w[0]);continue;}
         if(active!=requested)continue;
-        if(command.key=="objecttemplate.geometry")geometry=canonical(command.args);
+        if(command.key=="objecttemplate.geometry"||command.key=="objecttemplate.setgeometry")geometry=canonical(command.args);
         else if(command.key=="objecttemplate.createskeleton")out.skeleton=canonical(command.args);
         else demand(command.key=="objecttemplate.name"||command.key=="objecttemplate.hasdynamicshadow","Unsupported resolved AnimatedBundle command");
     }
     demand(!geometry.empty(),"Soldier child lacks geometry");
-    demand(out.type=="simpleobject"||(out.type=="animatedbundle"&&!out.skeleton.empty()),"Unsupported soldier visual child class or skeleton");
-    out.source=source;active.clear();bool found=false;
+    demand(out.type=="simpleobject"||out.type=="bundle"||(out.type=="animatedbundle"&&!out.skeleton.empty()),"Unsupported soldier visual child class or skeleton");
+    out.source=source;active.clear();bool found=false,rigid=false;
+    auto accept=[&](const std::string& type){
+        rigid=type=="standardmesh"&&(out.type=="simpleobject"||out.type=="bundle");
+        demand(rigid||type=="animatedmesh",("Unsupported soldier child geometry: "+type).c_str());
+    };
     auto path=canonical((std::filesystem::path(source).parent_path()/"geometries.con").generic_string());
     if(assets.contains(path))for(const auto& command:commands(assets.text(path))) {
         auto w=words(command.args);if(command.key=="geometrytemplate.create"){
-            demand(w.size()==2,"Invalid geometry declaration");active=canonical(w[1]);if(active==geometry){demand(!found&&canonical(w[0])=="animatedmesh","Unsupported AnimatedBundle geometry");found=true;}continue;}
-        if(active!=geometry)continue;
+            demand(w.size()==2,"Invalid geometry declaration");active=canonical(w[1]);if(active==geometry){demand(!found,"Duplicate soldier child geometry");accept(canonical(w[0]));found=true;}continue;}
+        if(active!=geometry||command.key=="renderer.beginglobalcluster"||command.key=="renderer.endglobalcluster")continue;
         if(command.key=="geometrytemplate.file"&&!command.args.empty())out.mesh=canonical(command.args);
         else if(command.key=="geometrytemplate.setskin")out.skin=canonical(command.args);
         else demand(command.key=="geometrytemplate.setlodrange"||command.key=="geometrytemplate.setlodpercent"||
-            command.key=="geometrytemplate.hasdynamicshadow","Unsupported AnimatedBundle geometry property");
+            command.key=="geometrytemplate.hasdynamicshadow"||command.key=="geometrytemplate.cullfactor",
+            ("Unsupported AnimatedBundle geometry property: "+command.key).c_str());
     }
     if(!found){
-        const auto catalog=SoldierKitGeometryCatalog::load(assets);
+        // The inventory already resolved the mounted geometry scripts. A
+        // random appearance must not rescan all archives on its first spawn.
+        const auto catalog=rig&&rig->geometryDeclarations?
+            rig->geometryDeclarations:SoldierKitGeometryCatalog::load(assets);
         const auto shared=catalog->definitions.find(geometry);
-        demand(shared!=catalog->definitions.end()&&shared->second.type=="animatedmesh",("Unresolved AnimatedBundle geometry: "+geometry).c_str());
+        demand(shared!=catalog->definitions.end(),("Unresolved AnimatedBundle geometry: "+geometry).c_str());
+        accept(shared->second.type);
         out.mesh=shared->second.file;out.skin=shared->second.skin;out.scale=shared->second.scale;
     }
-    demand(!out.mesh.empty()&&!out.skin.empty(),"AnimatedBundle lacks authored mesh/skin");
+    demand(!out.mesh.empty()&&(rigid||!out.skin.empty()),"AnimatedBundle lacks authored mesh/skin");
     if(out.mesh.rfind("standardmesh/",0)!=0)out.mesh="standardmesh/"+out.mesh;
     if(std::filesystem::path(out.mesh).extension()!=".sm")out.mesh+=".sm";
     return out;
@@ -132,4 +137,71 @@ void AnimatedBundleModel::PoseJob::run()const{
     if(!model->deferSkinUntilDraw)model->geometry.update(pose);
 }
 void AnimatedBundleModel::update(const AnimationInstance* state){preparePose(state).run();}
+
+ScriptedBundlePlayer::ScriptedBundlePlayer(Vfs& v,const AnimationStates& states,const Mesh& source,
+        const std::string& skin,const Properties& p,uint32_t seed):
+    animation(states),model(v,[&]{
+        SoldierVisualPart part;
+        part.type="animatedbundle";
+        part.skeleton=resolveLevelFile(v,v.levelPrefix(),p.at("createskeleton"));
+        return part;
+    }()),random{seed},initialSeed(seed){
+    const auto& name=p.at("setanimationstate");
+    const int initial=states.find(name);
+    demand(initial>=0,("Missing template animation state "+name).c_str());
+    animation.reset(initial);
+    model.replaceGeometry(source,decodeTrackSkin(v.read(resolveLevelFile(v,v.levelPrefix(),skin))));
+}
+ScriptedBundlePlayer::ScriptedBundlePlayer(const ScriptedBundlePlayer& prototype,uint32_t seed):
+    animation(prototype.animation),model(prototype.model),random{seed},initialSeed(seed){
+    demand(!prototype.initialized,"Expected an unsampled animation template");
+}
+void ScriptedBundlePlayer::restart(const ScriptedBundlePlayer& prototype){
+    // Visibility loss used to destroy the player. Restore its original
+    // clock (including synchronized phase) while keeping the buffers.
+    demand(!prototype.initialized,"Expected an unsampled animation template");
+    animation=prototype.animation;
+    model.reset();random.seed=initialSeed;sampled=0;initialized=false;
+}
+size_t ScriptedBundlePlayer::estimatedInstanceBytes()const{
+    // Bone names/poses and vertex arrays are per placement. The clip
+    // data, bone lookup and skin binding are shared by all copies.
+    const auto& mesh=model.geometry.mesh;
+    if(!mesh.collision.empty()||!mesh.collisionLods.empty())return SIZE_MAX;
+    const auto& pose=model.skeleton();
+    size_t bytes=sizeof(*this)+256+model.definition.skeleton.size();
+    bytes+=2*pose.bones.size()*sizeof(SkeletonBone)+3*pose.world.size()*sizeof(M4);
+    for(const auto& bone:pose.bones)bytes+=2*bone.name.size();
+    for(const auto& part:mesh.parts){
+        bytes+=sizeof(MeshPart)+part.material.size()+part.texture.size()+128;
+        bytes+=part.vertices.size()*sizeof(MeshVertex)+part.indices.size()*sizeof(uint32_t)+
+            part.lightmapUV.size()*sizeof(V2);
+    }
+    return bytes;
+}
+const Mesh& ScriptedBundlePlayer::sample(uint32_t ageTicks){
+    // A pooled object or a restarted round may present an earlier age.
+    // Rewind the state machine and its random phase together.
+    if(ageTicks<sampled){
+        animation.reset(animation.defaultState);
+        model.reset(); // A zero-weight first pose must blend from the bind pose.
+        random.seed=initialSeed;
+        sampled=0;
+        initialized=false;
+    }
+    if(initialized&&sampled==ageTicks)return model.geometry.mesh;
+    const AnimationRandom next=[this]{return random.next();};
+    if(!initialized){
+        animation.checkTransitions(next);
+        animation.update(0,0,next,std::string{});
+        initialized=true;
+    }
+    if(ageTicks!=sampled){
+        animation.checkTransitions(next);
+        animation.update(float(ageTicks-sampled)/30.f,0,next,std::string{});
+    }
+    model.update(animation);
+    sampled=ageTicks;
+    return model.geometry.mesh;
+}
 }

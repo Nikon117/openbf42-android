@@ -36,7 +36,14 @@ struct SoundLayer {
     std::shared_ptr<const SoundSample> sample;
     float randomPitchLow=0,randomPitchHigh=0;
     simd::float3 relativePosition={0,0,0};
-    bool volumeTrigger=false,finishSample=false;
+    bool volumeTrigger=false,finishSample=false,resetOnStop=false;
+    float pan=.5f;
+    void balance(std::array<float,3>& levels) const {
+        // A centred authored pan leaves 3D positioning and both channels
+        // of stereo samples intact. The third value is distance rolloff.
+        if(pan<.5f)levels[1]*=pan*2;
+        else if(pan>.5f)levels[0]*=(1-pan)*2;
+    }
     float gain(const SoundControls&,float groupVolume=1) const;
     float pitch(const SoundControls&) const;
     // A Release trigger starts its recording when the owner stops. It

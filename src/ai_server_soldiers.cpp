@@ -33,6 +33,13 @@ inline std::vector<std::string> spawnKitNames(const SoldierSpawnCatalog& spawns,
 VehicleWeaponCatalog serverWeapons(Vfs& assets,const SoldierInventoryCatalog& inventory,const VehicleModels* placed,SceneAiHierarchies& hierarchy){
     auto projection=inventory.weaponProjection();
     if(!placed)return VehicleWeaponCatalog::load(assets,projection,{},&hierarchy);
+    // Scene::load covers shared objects and static placements. The selected
+    // mode runs later, and can supply otherwise unresolved child templates.
+    // Existing declarations keep the same precedence as in the scene.
+    if(placed->levelSpawns){
+        const auto& declarations=placed->levelSpawns->hierarchy;
+        hierarchy.insert(declarations.begin(),declarations.end());
+    }
     VehicleModel mounted;
     auto includeGuns=[&](const VehicleModel& vehicle){
         for(const auto& node:vehicle.nodes)if(node.type=="firearms")mounted.nodes.push_back(node);
@@ -54,7 +61,8 @@ VehicleWeaponCatalog serverWeapons(Vfs& assets,const SoldierInventoryCatalog& in
 AiServerSoldiers::AiServerSoldiers(Vfs& assets,const Terrain& terrain,const SoldierSpawnCatalog& spawns,
             SoldierPlayerOwners& players,ObjectIdentityRegistry& ids,AiKitRegistry& aiKits,
             AiLiveInformationWorld& live,const AiPathfindingSetup& path,ParticleRandom& random,
-            const std::function<uint32_t()>& word,AiServerSoldierWorldSources services,const VehicleModels* placedModels)
+            const std::function<uint32_t()>& word,AiServerSoldierWorldSources services,const VehicleModels* placedModels,
+            const std::vector<AiStartupCommand>& roundTemplates)
         :assets_(assets),players_(players),scene_(Scene::load(assets,terrain.prefix,&terrain)),
         contacts_(loadContactMaterials(assets,"bf1942/game/materialmanagerdefine.con")),damage_(DamageMaterials::load(assets)),
         inventory_(SoldierInventoryCatalog::load(assets,spawnKitNames(spawns,placedModels))),
@@ -65,7 +73,7 @@ AiServerSoldiers::AiServerSoldiers(Vfs& assets,const Terrain& terrain,const Sold
         },services.time),
         time_(services.time),path_(path),actors(assets,terrain,scene_,contacts_.materials,damage_,ids),
         soldiers(live,templates_,path,aiKits,hand_,std::move(services)){
-    declarationIssues_=loadAiObjectDeclarations(assets,templates_,&weaponTemplates_);
+    declarationIssues_=loadAiObjectDeclarations(assets,templates_,&weaponTemplates_,roundTemplates);
     actors.mountedPose=[this](int id,SoldierPreview& soldier,SoldierBodyPose& body,MountedSoldierIkBindings::Phase phase){
         auto* owner=players_.find(id);
         if(!owner||owner->soldier()!=&soldier||!owner->controlledObject())return;

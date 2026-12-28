@@ -93,7 +93,8 @@ private:
     bool expandingAlias_=false;
     unsigned fileDepth_=0;
     bool executeFile(const AiStartupInvocation&,bool included);
-    void line(AiStartupSource,const std::string&);
+    struct SourceConditions;
+    void line(AiStartupSource,const std::string&,SourceConditions* conditions=nullptr);
     std::string substitute(const std::string&,bool retainExternal=false)const;
     bool setVariable(const std::string& key,const std::string& value);
     bool expression(const std::vector<std::string>&)const;

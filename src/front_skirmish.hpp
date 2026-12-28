@@ -22,6 +22,9 @@ struct FrontMatchSettings {
     float ticketRatio=1,friendlyFire=1,spawnTime=20,spawnDelay=3,startDelay=0;
     unsigned timeLimit=0;
     bool cooperative=false,versusAI=true;
+    bool captureTheFlag=false;
+    unsigned scoreLimit=0;
+    std::string serverName;
     std::string levelScript()const;
 };
 struct FrontSkirmishSettings {
@@ -29,6 +32,7 @@ struct FrontSkirmishSettings {
     int botPercent=100,cpuPercent=20;
     bool allowNoseCamera=true;
     std::optional<int> connectionProfile;
+    std::string serverName;
 
     bool set(const std::string& binding,float value);
     FrontMatchSettings match(unsigned basePlayers,int team)const;

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="org.openbf42.mobile" android:versionCode="10001" android:versionName="1.0.1">
+    package="org.openbf42.mobile" android:versionCode="10002" android:versionName="1.0.2">
     <uses-permission android:name="android.permission.VIBRATE"/>
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
     <uses-feature android:glEsVersion="0x00020000" android:required="true"/>

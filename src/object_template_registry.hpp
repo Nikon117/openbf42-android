@@ -149,6 +149,7 @@ class ObjectTemplateRegistry {
     std::shared_ptr<LodSelectorDeclaration> activeSelector_;
     OriginalConsoleBoolArgument destroyedLodArgument_;
     std::map<std::string,std::string> stringArguments_;
+    std::map<std::string,float> engineArguments_;
     int vehicleCameraShakeArgument_=0; // Static extraction slot of the registered console property.
     float collisionBoneThreshold_=0,collisionBoneShift_=0;
     int32_t collisionBoneMaterial_=0;

@@ -44,7 +44,13 @@ std::map<std::string,Properties> parse(const std::string& text,std::vector<Origi
         }
         expect("subshader");const auto name=canonical(take().text),type=canonical(take().text);expect("{");
         const bool patch=type=="patchterrain/mask"||type=="patchterrain/single"||type=="patchterrain/water";
-        demand(type=="standardmesh/default"||(patch&&declarations),("Unsupported mesh subshader builder: "+type).c_str());Properties properties;
+        // Numbered sky layers carry the same fields as the base builder.
+        // Car meshes use the ordinary material plus explicit envmap flags.
+        const auto family=type.substr(0,type.find_last_not_of("0123456789")+1);
+        const bool sky=family=="standardmesh/skybox"||family=="standardmesh/cloud";
+        demand(family=="standardmesh/default"||family=="standardmesh/car"||sky||(patch&&declarations),
+               ("Unsupported mesh subshader builder: "+type).c_str());
+        Properties properties;
         while(at<tokens.size()&&tokens[at].text!="}"){
             const auto key=canonical(take().text);Property p;p.text=take().text;const auto lowered=canonical(p.text);
             if(lowered=="true"||lowered=="false"){p.kind=Property::Boolean;p.boolean=lowered=="true";}
@@ -59,6 +65,12 @@ std::map<std::string,Properties> parse(const std::string& text,std::vector<Origi
             expect(";");properties[key]=std::move(p);
         }
         expect("}");
+        // The sky builder uses the same material fields without implicit
+        // directional lighting. Explicit properties retain priority.
+        if(sky){
+            Property unlit;unlit.kind=Property::Boolean;unlit.boolean=false;
+            properties.emplace("lighting",unlit);
+        }
         if(declarations){
             OriginalStandardMeshShaderDeclaration declaration;declaration.name=name;
             const auto texture=properties.find("texture");
@@ -82,9 +94,12 @@ std::vector<std::string> originalStandardMeshTextureRequests(const std::string& 
 std::vector<OriginalStandardMeshShaderDeclaration> originalStandardMeshShaderDeclarations(const std::string& text){
     std::vector<OriginalStandardMeshShaderDeclaration> declarations;parse(text,&declarations);return declarations;
 }
-void applyStandardMeshMaterialScript(Mesh& mesh,Vfs& assets,const LevelTexturePaths& paths,const std::string& script){
+void applyStandardMeshMaterialScript(Mesh& mesh,Vfs& assets,const LevelTexturePaths& paths,const std::string& script,
+        bool useDefaultTexture,std::vector<StandardMeshBlend>* blends){
     const auto shaders=parse(script);
+    if(blends){blends->clear();blends->reserve(mesh.parts.size());}
     for(auto& part:mesh.parts){
+        auto* blend=blends?&blends->emplace_back():nullptr;
         const auto shader=shaders.find(canonical(part.material));part.texture.clear();
         if(shader==shaders.end()){
             // ShaderManager::load0x23100c returns DefaultShader for absent names.
@@ -93,6 +108,15 @@ void applyStandardMeshMaterialScript(Mesh& mesh,Vfs& assets,const LevelTexturePa
         const auto& p=shader->second;part.defaultShader=false;part.standardMaterial=true;
         auto flag=[&](const std::string& name,bool fallback){const auto found=p.find(name);return found!=p.end()&&found->second.kind==Property::Boolean?found->second.boolean:fallback;};
         part.transparent=flag("transparent",false);part.lighting=flag("lighting",true);part.twoSided=flag("twosided",false);part.depthWrite=flag("depthwrite",true);
+        if(blend){
+            if(auto dst=p.find("blenddest");dst!=p.end()){
+                const auto mode=canonical(dst->second.text);
+                demand(mode=="one"||mode=="invsourcealpha","Unsupported mesh Particle destination blend");
+                blend->additive=mode=="one";
+            }
+            if(auto src=p.find("blendsrc");src!=p.end())
+                demand(canonical(src->second.text)=="sourcealpha","Unsupported mesh Particle source blend");
+        }
         part.environmentMap=flag("envmap",false);
         part.textureFade=flag("texturefade",false);
         // Script names are canonicalized; original typed getters leave the
@@ -105,6 +129,9 @@ void applyStandardMeshMaterialScript(Mesh& mesh,Vfs& assets,const LevelTexturePa
         const auto power=p.find("materialspecularpower");part.materialSpecularPower=power!=p.end()&&power->second.kind==Property::Number?power->second.number:20.f;
         part.alphaTest=true;part.alphaTestRef=0;
         if(const auto ref=p.find("alphatestref");ref!=p.end()&&ref->second.kind==Property::Number){
+            // StandardMeshShader::beginPass (0x328738) resets the alpha
+            // reference for transparent particle geometry.
+            if(blend&&!part.transparent)blend->alphaTestRef=ref->second.number;
             const float scaled=ref->second.number*255.f;demand(std::isfinite(scaled)&&double(scaled)>=INT32_MIN&&double(scaled)<=INT32_MAX,"Shader alpha reference outside original integer conversion");
             const float rounded=float(int(scaled))+.5f;
             demand(double(rounded)>=INT32_MIN&&double(rounded)<=INT32_MAX,"Shader alpha reference outside second original integer conversion");
@@ -114,7 +141,7 @@ void applyStandardMeshMaterialScript(Mesh& mesh,Vfs& assets,const LevelTexturePa
         }
         if(const auto texture=p.find("texture");texture!=p.end()&&texture->second.kind==Property::String&&!texture->second.text.empty()){
             part.texture=paths.resolve(assets,texture->second.text);
-            if(!assets.contains(part.texture)){
+            if(useDefaultTexture&&!assets.contains(part.texture)){
                 const auto missing=part.texture;part.texture=paths.resolve(assets,"texture/defaulttexture");
                 demand(assets.contains(part.texture),("Vehicle texture and original fallback missing: "+missing).c_str());
             }

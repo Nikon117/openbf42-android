@@ -14,6 +14,7 @@ public:
     bool open(const std::filesystem::path& path);
     void close();
     double duration() const;
+    double frameInterval() const;
     bool hasAudio() const;
     // The returned image remains valid until the next frame/open/close call.
     // An unchanged timestamp or an unavailable movie returns nullptr.

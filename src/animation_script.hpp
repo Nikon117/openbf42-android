@@ -32,5 +32,5 @@ AnimationScriptProfile loadAnimationScript(
     const std::function<bool(const std::string&)>& clipExists,const std::string& root);
 // Complete original upper/item/weapon/face/lower states, including authored
 // vehicle and hit poses. Historical restricted movement loaders stay separate.
-AnimationScriptProfile loadArmedAnimations(Vfs&);
+AnimationScriptProfile loadArmedAnimations(Vfs&,const std::string& modeScript={});
 }

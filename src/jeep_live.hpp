@@ -236,6 +236,7 @@ public:
         const M4& camera,std::optional<uint32_t> actionIndex);
     size_t projectileImpacts() const;
     std::function<void(const VehicleWeaponEvent&)> weaponEvent;
+    void presentSoldierDeath(const SoldierPreview&);
     // Optional presentation notification, emitted only after a successful local cycle.
     std::function<void()> localFireFeedback;
     // Presentation can associate a live shot with its firing node. The
@@ -528,7 +529,8 @@ private:
     double collisionWorldTime()const{return hostedCollisionTime?hostedCollisionTime():double(ticks)/30;}
     JeepLiveWorld* hostedCollisionWorld=nullptr;
     std::map<const VehicleDynamics*,double> localDriverExitTime;
-    std::vector<SupplyWeapon> soldierSupplyWeapons();
+    std::vector<SupplyWeapon> soldierSupplyWeapons(const SoldierPlayerOwner&);
+    void visitProjectileSupplies(const std::function<void(SupplyDepotState&,ObjectNode&,bool)>&) const;
     std::vector<int> vehicleSupplyWeaponTypes(size_t model,size_t owner) const;
     std::vector<std::function<void()>> pendingObjectRemoval;
     RepairResult useOwnedRepairPack(SoldierPreview&,const SoldierRepairParameters&,const RespawnPlayer&,const SoldierInventory*);
@@ -550,6 +552,7 @@ private:
     void bindRootStepExtension(size_t);
     size_t addVehicle(const VehicleModel&);
     size_t addSpawnedVehicle(std::unique_ptr<VehicleModel>);
+    void registerChildSpawners(size_t id);
     bool placeItemVehicle(const VehicleWeaponShot&,SoldierPreview&,uint64_t itemOwner);
     const ModItemPlacement* itemPlacement(const std::string& item,const std::string& projectile);
     bool placementObstructed(const VehicleWeaponDefinition&,SoldierPreview&);
@@ -567,10 +570,11 @@ private:
         ObjectNode* externalObject=nullptr;
         VehicleDynamics* externalBody=nullptr;
         std::optional<uint64_t> externalOwner;
-        bool retired=false;
+        bool retired=false,damageStage=false;
         LiveSpawner(std::shared_ptr<const VehicleSpawnerPlacement> p,int count,int capacity):
             placement(std::move(p)),state(placement->definition,count,capacity){}
     };
+    LiveSpawner* damageSpawner(size_t model,size_t node,const VehicleModels::EffectBindings::Damage&);
     void retireSpawner(LiveSpawner&);
     std::vector<std::unique_ptr<LiveSpawner>> vehicleSpawners;
     std::map<size_t,size_t> initialVehicleSpawners;
@@ -646,6 +650,20 @@ private:
     };
     std::vector<SupplyDepotPlacement> supplyPlacements;
     std::vector<std::unique_ptr<StaticSupply>> staticSupplies;
+    struct DamageAction {
+        struct Depot {
+            std::unique_ptr<StaticSupply> supply;
+            std::optional<ArmorState> health;
+            M4 offset;
+        };
+        size_t model,node;
+        const VehicleModels::EffectBindings::Stages* stages;
+        std::optional<int> selected;
+        std::vector<LiveSpawner*> spawners;
+        std::vector<Depot> depots;
+    };
+    std::vector<DamageAction> damageActions;
+    void updateDamageActions();
     struct AttachedSupply {
         size_t model,node;
         SupplyDepotState state;

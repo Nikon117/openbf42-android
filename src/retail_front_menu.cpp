@@ -70,7 +70,7 @@ struct Page {
         if(type=="AddData")return a+b;
         if(type=="SubData")return a-b;
         if(type=="MultData")return a*b;
-        if(type=="DivData")return b!=0?a/b:0;
+        if(type=="DivData")return menuQuotient(a,b);
         throw std::runtime_error("Unsupported front-end numeric value "+type+" at "+std::to_string(p));
     }
     std::string string(const MemeRecords& m,size_t p,bool& local)const{
@@ -250,7 +250,7 @@ struct Page {
                 if(active||!value.empty())out.pictureRequests.push_back({value,active?
                     RetailMenuPictureRequest::Kind::Movie:RetailMenuPictureRequest::Kind::MovieFallback});
             }
-            if(!fallback.empty()&&state.color[3]>0){
+            if((!fallback.empty()||(active&&!movie.empty()))&&state.color[3]>0){
                 if(!movie.empty()&&active)out.movies.emplace(out.draws.size(),movie);
                 draw(p,state,fallback);
             }

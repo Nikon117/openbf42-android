@@ -11,7 +11,7 @@
 
 ## Tested games and mods
 
-The base game and both official expansions, **The Road to Rome** (`XPack1`) and **Secret Weapons of WWII** (`XPack2`), have been tested. The following ten community mods were tested on selected maps. Coverage varies by map and mode. Online multiplayer is untested.
+The base game and both official expansions, **The Road to Rome** (`XPack1`) and **Secret Weapons of WWII** (`XPack2`), have been tested. The community mods below were tested on selected maps. Coverage varies by map and mode. Online multiplayer is untested.
 
 | Mod | Folder | Additional content |
 | --- | --- | --- |
@@ -19,6 +19,12 @@ The base game and both official expansions, **The Road to Rome** (`XPack1`) and 
 | Forgotten Hope Secret Weapon (FHSW) 0.81 | `FHSW` | FH 0.7 and FH Fan Mappack 6 |
 | Desert Combat 0.7 | `DesertCombat` | — |
 | Desert Combat Final | `DC_Final` | Desert Combat 0.7 |
+| DC Extended 0.9 | `DC_Extended` | Desert Combat 0.7 |
+| DCFX (Joint Arsenals) 1.a | `DCFX` | Desert Combat 0.7, DC Final, DC Extended |
+| DCFX (Joint Arsenals) .2a.1b | `DCFX_2a1b` | Desert Combat 0.7, DC Final, DC Extended |
+| BF2 1.0 | `BF2` | — |
+| Battlefield Heroes 5.3F | `bfheroes` | — |
+| GCN Mario Kart v12F | `GCN_Mario_Kart` | — |
 | Battlegroup42 1.8 | `battlegroup42` | — |
 | Battlefield 1918 3.4b | `bf1918` | — |
 | Battlefield 1917–1922 (Russian Civil War) 1.1 | `bf1919` | Battlefield 1918 |

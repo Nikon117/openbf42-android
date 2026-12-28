@@ -2,6 +2,8 @@
 #include "jeep_live.hpp"
 #include "camera_vehicle_fov.hpp"
 #include "emitted_object_world.hpp"
+#include "armor_effect_selection.hpp"
+#include "soldier_model.hpp"
 #include "particle_effects.hpp"
 #include "ai_server_spawn_selection.hpp"
 #include "conquest_object.hpp"
@@ -217,7 +219,7 @@ JeepLiveWorld::JeepLiveWorld(const VehicleModels& m,const Terrain& t,const Scene
             materializedVehicleModels.push_back(std::move(child));
             id=addVehicle(*materializedVehicleModels.back());
         }
-        if(!model.spawnChildren.empty()){
+        if(!model.spawnChildren.empty()&&!(model.variantTrees&&model.variantTrees->variantSpawners)){
             const auto& live=modelDefinition(id);
             for(size_t n=0;n<model.spawnChildren.size();++n)
                 if(model.spawnChildren[n]!=live.spawnChildren.at(n)||parent!=attachments.end())
@@ -331,6 +333,14 @@ JeepLiveWorld::NodeUpdate& JeepLiveWorld::registerNodeUpdate(size_t model,size_t
 }
 void JeepLiveWorld::registerVehicleSupplies(size_t m) {
     if(!supplyRandom)return;
+    if(auto* effects=vehicleCatalog.effectBindings.get();effects&&!effects->actions.empty()){
+        const auto& body=*bodies[m];
+        for(const auto& [node,armor]:body.armor){
+            const auto& name=body.graph.model.nodes[node].name;
+            if(auto i=effects->actions.find(name);i!=effects->actions.end())
+                damageActions.push_back({m,node,&i->second,{},{},{}});
+        }
+    }
     for(size_t n=0;n<bodies[m]->graph.model.nodes.size();++n)
         if(const auto& d=bodies[m]->graph.model.nodes[n].supply){
             auto value=supplyRandom();demand(value<=INT32_MAX,"SupplyDepot constructor requires original nonnegative rand");
@@ -338,19 +348,69 @@ void JeepLiveWorld::registerVehicleSupplies(size_t m) {
             registerNodeUpdate(m,n).depot=attachedSupplies.size()-1;
         }
 }
+void JeepLiveWorld::updateDamageActions(){
+    // The currently selected Armor stage owns the sources it started.
+    // Objects already spawned have their own independent death timers.
+    for(auto& action:damageActions){
+        const auto& body=*bodies[action.model];
+        const auto& armor=body.armor.at(action.node);
+        const auto& stages=*action.stages;
+        const auto it=body.removed()?stages.end():originalArmorEffectStage(stages,armor.hitpoints,
+            armor.lastHitMaterial,armor.collisionWithWater);
+        std::optional<int> key;
+        if(it!=stages.end())key=it->first;
+        if(key!=action.selected){
+            for(auto* spawner:action.spawners)if(!spawner->retired)retireSpawner(*spawner);
+            action.spawners.clear();action.depots.clear();action.selected=key;
+            if(key)for(const auto& entry:it->second){
+                if(auto* spawner=damageSpawner(action.model,action.node,entry)){
+                    action.spawners.push_back(spawner);continue;
+                }
+                auto found=vehicleCatalog.damageDepots.find(entry.name);
+                if(found==vehicleCatalog.damageDepots.end())continue;
+                const auto& source=found->second;
+                SupplyDepotPlacement p;p.name=source.name;p.definition=*source.supply;
+                DamageAction::Depot depot;
+                depot.offset=placementTransform(entry.position,V3{});
+                depot.supply=std::make_unique<StaticSupply>(p,originalSupplyInitialTime(int(supplyRandom()),30));
+                const auto health=ArmorParameters::fromNode(source);
+                if(health.enabled)depot.health.emplace(health);
+                action.depots.push_back(std::move(depot));
+            }
+        }
+        if(body.removed()){action.stages=nullptr;continue;}
+        for(auto& d:action.depots){
+            if(d.health)d.health->update(1.f/30);
+            d.supply->object.world=originalMatrixMultiply(d.offset,modelWorld(action.model,action.node));
+        }
+    }
+    damageActions.erase(std::remove_if(damageActions.begin(),damageActions.end(),
+        [](const auto& a){return !a.stages;}),damageActions.end());
+}
 void JeepLiveWorld::updateStaticSupplies(const std::function<void(size_t,size_t)>& updateWeapon) {
-    auto update=[&](SupplyDepotState& state,ObjectNode& object,bool destroyed){
+    auto update=[&](SupplyDepotState& state,ObjectNode& object,bool destroyed,bool deployed=false){
         if(object.flags&1)return;
         const double time=double(uint32_t(ticks+1))*(1.0/double(30.f));
         // Build consumer views only on an actual depot update, preserving the
         // original double-minus-float, strict-greater cadence.
         if(time-double(state.lastUpdateTime())<=double(state.definition().updateInterval))return;
         std::vector<SupplyTarget> soldiers;
-        if(state.definition().workOnSoldiers&&lifecycle&&currentSoldier&&currentSoldier->healthEnabled()){
-            auto& soldier=*currentSoldier;SupplyTarget target;target.object=&soldier.state().object;target.alive=player.alive;target.team=player.team;
-            target.hitpoints=soldier.obstacleArmor()->hitpoints;target.maxHitpoints=soldier.obstacleArmor()->maxHitpoints;
-            target.heal=[&soldier](float amount){if(amount>=0)soldier.heal(amount);else soldier.damage(-amount);};
-            target.weapons=soldierSupplyWeapons();soldiers.push_back(std::move(target));
+        if(state.definition().workOnSoldiers&&!destroyed&&lifecycle){
+            auto add=[&](const SoldierPlayerOwner& owner){
+                auto* soldier=owner.soldier();
+                if(!owner.player.alive||!soldier||!soldier->healthEnabled()||soldier->dead()||soldier->removed())return;
+                if(state.definition().team&&state.definition().team!=owner.player.team)return;
+                if(!withinSupplyRadius(object,soldier->state().object,state.definition().radius))return;
+                SupplyTarget target;target.object=&soldier->state().object;target.alive=true;target.team=owner.player.team;
+                target.hitpoints=soldier->obstacleArmor()->hitpoints;target.maxHitpoints=soldier->obstacleArmor()->maxHitpoints;
+                target.heal=[soldier](float amount){if(amount>=0)soldier->heal(amount);else soldier->damage(-amount);};
+                target.weapons=soldierSupplyWeapons(owner);soldiers.push_back(std::move(target));
+            };
+            // Static depots are already projected into the AI supply schedule.
+            // Thrown depots only exist here, in the common projectile world.
+            if(!deployed)add(localPlayerOwner());
+            else if(!hostedDamagePlayers.empty()){for(auto* p:hostedDamagePlayers)if(p)add(*p);}
+            else for(const auto& p:playerOwners_.records())add(*p);
         }
         // WorldPref increments its uint32 tick before ordinary object work.
         state.update(time,destroyed,object,soldiers,state.definition().workOnVehicles&&!destroyed?
@@ -377,9 +437,18 @@ void JeepLiveWorld::updateStaticSupplies(const std::function<void(size_t,size_t)
     // controlled gun must finish its update before an airfield depot refills it.
     if(active&&owner)visit(*active,true);
     for(auto& depot:staticSupplies)update(depot->state,depot->object,false);
+    if(!damageActions.empty()){
+        updateDamageActions();
+        for(auto& action:damageActions)for(auto& depot:action.depots)
+            if(!depot.health||(!depot.health->destroyed&&!depot.health->removed))
+                update(depot.supply->state,depot.supply->object,false,true);
+    }
+    if(auto effects=emittedObjects.lock())for(auto& depot:effects->supplies)if(depot->active())
+        update(depot->state,depot->object,false,true);
     // The admitted creation projection constructs static objects, then vehicle
     // roots and children in preorder. Do not update controlled nodes twice.
     for(size_t model=0;model<nodeUpdates.size();++model)visit(model,false);
+    visitProjectileSupplies([&](SupplyDepotState& state,ObjectNode& object,bool destroyed){update(state,object,destroyed,true);});
 }
 SupplyHudState JeepLiveWorld::supplyHud() const {
     SupplyHudState out;if(!lifecycle||!currentSoldier)return out;
@@ -396,6 +465,14 @@ SupplyHudState JeepLiveWorld::supplyHud() const {
         const auto next=originalSupplyHud(state.definition(),object,p);out.heal|=next.heal;out.ammo|=next.ammo;out.repair|=next.repair;
     };
     for(const auto& depot:staticSupplies)add(depot->state,depot->object);
+    if(auto effects=emittedObjects.lock())for(auto& depot:effects->supplies)if(depot->active())
+        add(depot->state,depot->object);
+    for(const auto& action:damageActions)for(const auto& depot:action.depots)
+        if(!depot.health||(!depot.health->destroyed&&!depot.health->removed))
+            add(depot.supply->state,depot.supply->object);
+    visitProjectileSupplies([&](SupplyDepotState& state,ObjectNode& object,bool destroyed){
+        if(!destroyed&&!(object.flags&1))add(state,object);
+    });
     for(const auto& depot:attachedSupplies){
         auto& body=*bodies[depot.model];
         if(!body.removed()&&!body.destroyed(depot.node)&&!body.graph.nodes[depot.node]->object.destroyed)
@@ -711,7 +788,7 @@ std::vector<SpawnMenuGroup> JeepLiveWorld::spawnMenuGroups() const {
             points.push_back({input.worldPosition,input.ancestorArmorCritical});
         }
         bool active=!spawns.eligible(id,group.team,[&](const auto& point){return spawnInputs(point);}).empty();
-        result.push_back({id,group.team,active,originalSpawnMenuCentroid(points)});
+        result.push_back({id,group.team,active,originalSpawnMenuCentroid(points),group.icon});
     }
     return result;
 }
@@ -722,6 +799,13 @@ std::optional<size_t> JeepLiveWorld::vehicleForSpawnPoint(const SoldierSpawnPoin
     return id;
 }
 M4 JeepLiveWorld::spawnWorld(const SoldierSpawnPoint& point) const {
+    if(point.carrier>=0){
+        // Keep simulation placements independent of camera and skeleton LOD.
+        const auto* holder=damagePlayer(point.carrier);
+        if(holder&&holder->hand.kitOwner==point.kitOwner&&holder->soldier())
+            return originalMatrixMultiply(point.authoredWorld,holder->soldier()->state().object.worldTransform());
+        return matrix_identity_float4x4;
+    }
     if(point.vehicleInstance)return bodies.at(point.vehicle)->graph.nodes.at(point.node)->object.worldTransform();
     if(auto id=vehicleForSpawnPoint(point))return bodies.at(*id)->graph.nodes.at(point.node)->object.worldTransform();
     return point.authoredWorld;
@@ -762,6 +846,13 @@ std::optional<std::pair<size_t,size_t>> JeepLiveWorld::spawnEntry(V3 position,in
     return chosen;
 }
 SpawnPointInputs JeepLiveWorld::spawnInputs(const SoldierSpawnPoint& point) const {
+    if(point.carrier>=0){
+        const auto* holder=damagePlayer(point.carrier);
+        if(!holder||holder->hand.kitOwner!=point.kitOwner||!holder->soldier()||
+            holder->soldier()->dead()||holder->soldier()->removed()){
+            SpawnPointInputs unavailable;unavailable.active=false;unavailable.ancestorArmorCritical=true;return unavailable;
+        }
+    }
     auto w=spawnWorld(point);auto p=w.columns[3].xyz;auto surface=terrain.facetedCollisionSurfaceAt(p.x,p.z);
     SpawnPointInputs input;input.worldPosition=p;input.boundsMinimum={0,0};input.boundsMaximum={terrain.worldSize,terrain.worldSize};
     input.terrainHeight=surface.height;input.terrainMaterial=terrain.materialAt(p.x,p.z);input.waterLevel=terrain.waterLevelAt(p);input.deadlyMaterial=7;
@@ -778,8 +869,33 @@ SpawnPointInputs JeepLiveWorld::spawnInputs(const SoldierSpawnPoint& point) cons
     }
     return input;
 }
+// Emit from the actual death transition, before ejection or corpse
+// transfer. A retained body must never start the same effect a second time.
+void JeepLiveWorld::presentSoldierDeath(const SoldierPreview& actor){
+    if(!weaponEvent||!actor.dead())return;
+    const auto& effects=(hostedCollisionWorld?hostedCollisionWorld->vehicleCatalog:vehicleCatalog).effectBindings;
+    if(!effects||effects->soldierDamage.empty())return;
+    const auto* source=actor.soldierTemplate();
+    const auto* armor=actor.obstacleArmor();
+    if(!source||!armor)return;
+    const auto found=effects->soldierDamage.find(canonical(source->name));
+    if(found==effects->soldierDamage.end())return;
+    const auto& stages=found->second;
+    auto stage=originalArmorEffectStage(stages,0,armor->lastHitMaterial,armor->collisionWithWater);
+    if(stage==stages.end())return;
+    const auto pose=actor.state().object.worldTransform();
+    for(const auto& child:stage->second){
+        if(child.name=="none"||effects->actionTemplates.count(child.name))continue;
+        VehicleWeaponEvent event;event.kind=VehicleWeaponEvent::Kind::EndEffect;
+        event.effect=child.name;
+        event.world=originalMatrixMultiply(placementTransform(child.position,V3{}),pose);
+        event.velocity=actor.state().physics.velocity;
+        weaponEvent(event);
+    }
+}
 void JeepLiveWorld::killed(SoldierPreview& soldier) {
     if(lifecycle&&player.alive) {
+        presentSoldierDeath(soldier);
         dropSoldierKit(driving());
         respawnClock.killed(player);
         if(playerScored)playerScored(player.id,player.team,soldier.deathScoreEvent());
@@ -809,7 +925,7 @@ void JeepLiveWorld::updateRespawns(SoldierPreview& soldier) {
         if(p.id!=player.id)return attemptIndependentSpawn(p);
         auto choices=spawns.eligible(p.requestedGroup,p.team,[&](const auto& point){return spawnInputs(point);});
         if(choices.empty())return false;
-        const auto& point=spawns.points.at(choices.at(originalSpawnRandom(spawnRandom)%choices.size()));
+        const auto point=spawns.points.at(choices.at(originalSpawnRandom(spawnRandom)%choices.size()));
         // The paratrooper branch precedes forced vehicle entry in spawnPlayer.
         auto world=spawnWorld(point);V3 velocity={0,0,0};
         std::optional<std::pair<size_t,size_t>> entry;
@@ -1132,7 +1248,28 @@ void JeepLiveWorld::boardLocalStation(SoldierPreview& soldier,int chosenKind,siz
 void JeepLiveWorld::configureParticleObjects(ParticleScene& scene){
     if(auto old=emittedObjects.lock())old->disconnectWorld();
     emittedObjects=scene.emittedObjectWorld();
-    if(auto owner=emittedObjects.lock())owner->configureWorld(terrain,contactMaterials,&scenery,&collisions);
+    if(auto owner=emittedObjects.lock()){
+        owner->configureWorld(terrain,contactMaterials,&scenery,&collisions);
+        if(objectIdentities)owner->bindIdentities(*objectIdentities);
+        owner->makeSupply=[this](const std::string& key)->std::unique_ptr<EmittedObjectWorld::Supply>{
+            auto found=vehicleCatalog.damageDepots.find(key);
+            if(!supplyRandom||found==vehicleCatalog.damageDepots.end()||!found->second.supply)return {};
+            return std::make_unique<EmittedObjectWorld::Supply>(found->second,originalSupplyInitialTime(int(supplyRandom()),30));
+        };
+        owner->spawnVehicle=[this](const std::string& key,M4 pose,V3 speed,V3 angular,unsigned team){
+            const auto found=vehicleCatalog.weaponTargets.find(key);
+            if(found==vehicleCatalog.weaponTargets.end())return;
+            auto model=std::make_unique<VehicleModel>(found->second);
+            model->spawnPlacement.reset();model->spawner.clear();
+            model->team=team;model->world=pose;
+            const auto id=addSpawnedVehicle(std::move(model));
+            auto& body=bodies.at(id)->body;
+            body.linear.velocity=speed;body.angular.velocity=angular;
+            if(hostedVehicleCreated)hostedVehicleCreated(id);
+            if(vehicleSpawned)vehicleSpawned(id);
+        };
+        owner->presentation=[this](const VehicleWeaponEvent& event){if(weaponEvent)weaponEvent(event);};
+    }
 }
 void JeepLiveWorld::worldStep(SoldierPreview& soldier) {
     // World mobile registration is newest-first. Only the player-owned subtree

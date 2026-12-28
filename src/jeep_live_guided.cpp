@@ -46,9 +46,7 @@ void JeepLiveWorld::registerLocalSoldierIdentity(SoldierPreview& soldier){
     if(!objectIdentities)return;
     auto* object=&soldier.state().object;
     if(vehicleIdentities.count(object))return;
-    for(const auto& [id,registered]:objectIdentities->allRegisteredObjects()){
-        (void)id;if(registered==object)return; // Canonical actor constructor already owns this ID.
-    }
+    if(objectIdentities->registeredId(*object))return; // Canonical actor constructor already owns this ID.
     auto& entry=vehicleIdentities[object];entry.object=object;objectIdentities->constructIdentity(entry);
 }
 void JeepLiveWorld::unregisterOwnedObjectIdentity(ObjectNode& object){
@@ -195,7 +193,7 @@ bool JeepLiveWorld::launchGuidedVehicle(ObjectNode& source,SoldierPlayerOwner& o
     demand(objectIdentities,"Guided launch requires the shared ObjectManager");
     uint32_t returnId=UINT32_MAX;
     if(auto entry=vehicleIdentities.find(&firingRoot);entry!=vehicleIdentities.end())returnId=entry->second.id;
-    else if(onFoot)for(auto [id,obj]:objectIdentities->allRegisteredObjects())if(obj==&firingRoot){returnId=id;break;}
+    else if(onFoot)returnId=objectIdentities->registeredId(firingRoot).value_or(UINT32_MAX);
     demand(returnId!=UINT32_MAX,"Guided launch requires the firing root's real ObjectManager ID");
     if(owner.bot)demand(hostedGuidedEnter&&hostedGuidedExit,"Guided launch requires hosted PCO transitions");
     auto model=std::make_unique<VehicleModel>(target);model->spawnPlacement.reset();model->spawner.clear();model->team=0;

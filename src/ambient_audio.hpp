@@ -12,7 +12,8 @@ struct AreaSoundDefinition {
     bool radiusSet=false;
     void setTriggerRadius(float);
     void addLinePoint(V2);
-    static AreaSoundDefinition load(const SceneObject&);
+    static AreaSoundDefinition loadCommands(const decltype(SceneObject::areaCommands)&);
+    static AreaSoundDefinition load(const SceneObject& o){return loadCommands(o.areaCommands);}
 };
 struct AreaSoundSample {
     enum class Action {Unchanged,Stop,Play} action=Action::Unchanged;
@@ -30,9 +31,12 @@ struct AmbientSoundBinding {
 struct AmbientSoundCatalog {
     std::vector<AmbientSoundBinding> objects;
     std::set<std::string> vehiclePerformances;
+    std::map<std::string,std::map<int,std::string>> vehicleLanguages;
+    std::shared_ptr<const VehicleModels::EffectBindings> attachedEffects;
     std::string environment;
     std::vector<std::string> issues;
-    static AmbientSoundCatalog load(Vfs&,const Scene&,GameplaySoundBank&,const VehicleModels* vehicles=nullptr);
+    static AmbientSoundCatalog load(Vfs&,const Scene&,GameplaySoundBank&,const VehicleModels* vehicles=nullptr,
+        const std::map<int,std::string>& languages={},int listenerTeam=0);
 };
 class AmbientSoundState {
     AmbientSoundCatalog catalog;
@@ -42,7 +46,8 @@ class AmbientSoundState {
     struct VehicleSource {
         size_t model,node;uint64_t owner;
         std::string script;
-        enum Kind {Stationary,Motion,Rotation,Gear} kind=Stationary;
+        enum Kind {Stationary,Motion,Rotation,Gear,Control} kind=Stationary;
+        std::string activeVoice;
         bool attached=false,playing=false;
         std::optional<bool> retract;
         unsigned patch=0;

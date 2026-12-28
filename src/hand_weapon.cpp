@@ -111,8 +111,13 @@ HandWeaponState::HandWeaponState(HandWeaponDefinition d,VehicleWeaponDefinition 
 }
 void HandWeaponState::constructChildVariants(unsigned& ordinal){
     demand(childVariantNames_.empty(),"Handheld child variants constructed twice");
-    for(const auto& child:definition_.childVariants)
+    for(const auto& child:definition_.childVariants){
+        if(!child.parentKey.empty()){
+            auto parent=childVariantNames_.find(child.parentKey);
+            if(parent==childVariantNames_.end()||parent->second!=child.parentChoice)continue;
+        }
         demand(childVariantNames_.emplace(child.key,originalBundleVariantName(child.base,child.count,ordinal)).second,"Repeated item variant construction path");
+    }
 }
 bool HandWeaponState::enableWithCurrentMagazine() {
     if(enabled_)return true;
@@ -183,7 +188,9 @@ bool HandWeaponState::originalReady() const {
     return animationInput().readyForStance();
 }
 HandWeaponAnimationInput HandWeaponState::animationInput()const {
-    return {enabled_,definition_.fireOnce,firearms_.fireLatch_,firearms_.altLatch_,firearms_.delayedFirePending(),
+    const bool alt=firearms_.definition_.input=="c_pialtfire";
+    return {enabled_,alt?firearms_.definition_.altFireOnce:definition_.fireOnce,
+        alt?firearms_.altLatch_:firearms_.fireLatch_,alt?firearms_.fireLatch_:firearms_.altLatch_,firearms_.delayedFirePending(),
         firearms_.ammo(),firearms_.fireRemaining(),1.f/firearms_.definition().roundsPerSecond,
         firearms_.ejectRemaining(),firearms_.reloadRemaining(),firearms_.overheatRemaining(),
         firearms_.fireDelayRemaining(),firearms_.definition().fireDelay};
@@ -224,12 +231,13 @@ bool HandWeaponState::reload(bool localHumanPlayer) {return enabled_&&firearms_.
 std::vector<VehicleWeaponShot> HandWeaponState::fire(bool held,bool messageForwarded,const M4& pose,V3 speed,float gravity,float fps,const VehicleWeaponFireContext* context) {
     if(!held||!messageForwarded)return {};
     firearms_.localHumanMessage_=context&&context->localHumanPlayer;
-    if(!enabled_||firearms_.definition_.magazineType==1){firearms_.recordFireMessage(false);return {};}
+    const bool alternate=firearms_.definition_.input=="c_pialtfire";
+    if(!enabled_||firearms_.definition_.magazineType==1){firearms_.recordFireMessage(alternate);return {};}
     require(firearms_.definition_.projectile.empty()||firearms_.deviation()<=.009999999776482582f||context,
         "Weapon dispersion requires the current original input index");
     VehicleWeaponFireContext wrapped=context?*context:VehicleWeaponFireContext{};
     wrapped.reloadStarted=[&]{if(zoom_.savedFieldOfView()>0)zoom_.set(false);if(context&&context->reloadStarted)context->reloadStarted();};
-    return firearms_.triggerMessage(false,pose,speed,gravity,fps,&wrapped);
+    return firearms_.triggerMessage(alternate,pose,speed,gravity,fps,&wrapped);
 }
 bool HandWeaponState::alternateFire(bool held,bool messageForwarded,const VehicleWeaponFireContext* context) {
     if(!held||!messageForwarded)return false;

@@ -33,6 +33,7 @@ inline std::vector<AiStartupDiagnostic> loadHostedCameraNetworkInfo(Vfs& assets,
             return result;
         });
     console.relativePaths=true;
+    console.readProperty=[&](const std::string& key){return assets.levelScriptMode.readProperty(key);};
     demand(console.run({file}),"Could not load authored FreeCamera network script");
     for(const auto& diagnostic:console.diagnostics){
         if(!legacy.count({diagnostic.source.file,diagnostic.source.line}))

@@ -8,6 +8,7 @@
 #include "soldier_spotting.hpp"
 namespace bf {
 class SoldierVehicleContacts;
+class SupplyDepotState;
 class ObjectIdentityRegistry;
 struct ModProjectileProfile {
     float ground=0,air=0,lifetimeScale=1;
@@ -44,6 +45,7 @@ class VehicleProjectileWorld {
     VehicleStaticContacts* scenery=nullptr;
     SoldierVehicleContacts* vehicles=nullptr;
     std::vector<std::unique_ptr<Entry>> entries;
+    std::map<uint64_t,Entry*> activeDepots;
     struct Pool {const VehicleProjectileDefinition* definition=nullptr;std::vector<Entry*> slots;size_t next=0;uint64_t lastScout=0;};
     struct Message {
         Entry* entry=nullptr;float deadline=0;uint32_t kind=0;uint64_t order=0;
@@ -68,7 +70,7 @@ class VehicleProjectileWorld {
     M4 pose(const Entry&) const;
     V3 velocity(const Entry&) const;
     Entry& create(const VehicleProjectileDefinition&,const M4&,bool pooled);
-    void activate(Entry&,V3 effectVelocity,double renderTimer,double simulationWorldTime);
+    void activate(Entry&,V3 effectVelocity,double renderTimer,double simulationWorldTime,bool sampleOnly=false);
     void stopPresentation(Entry&);
     void post(Entry&,float delay,uint32_t message);
     void cancelMessages(MessageTarget);
@@ -212,6 +214,7 @@ public:
     // projection may refresh the transform later without resampling controls.
     // Missing prior owners have been destroyed/reset, not stopped for reuse.
     std::vector<EngineSound> engineSounds() const;
+    void visitSupplies(const std::function<void(SupplyDepotState&,ObjectNode&,bool)>& visit) const;
     std::function<void(const VehicleWeaponEvent&)> event;
     std::function<void(const GameplaySoundEvent&)> soundEvent;
     std::function<void(uint64_t,const VehicleProjectileDefinition&,V3 launchPosition,ObjectNode& sourceRoot,

@@ -2,6 +2,8 @@
 #pragma once
 #include "ai_hosted_round.hpp"
 #include "frame_workers.hpp"
+#include "environment.hpp"
+#include "weather_particles.hpp"
 #include "front_skirmish.hpp"
 #include "game_mods.hpp"
 #include "compat/registry.hpp"
@@ -80,6 +82,7 @@ struct Match {
     ModOverlay overlay;
     Vfs assets;
     Terrain terrain;
+    LevelRenderSettings levelRender;
     Scene scene;
     VehicleModels vehicles;
     ConquestCatalog conquest;
@@ -100,6 +103,7 @@ struct Match {
     GameplaySoundBank soundBank;
     VehicleEffectSounds effectSounds;
     ParticleEffects particleData;
+    WeatherParticles weather;
     std::unique_ptr<ParticleScene> particles;
     struct EngineEffect {
         size_t model,visual,level,node;
@@ -107,8 +111,39 @@ struct Match {
         bool running=false;
     };
     std::vector<EngineEffect> engineEffects;
+    struct AttachedEffect {
+        size_t model,node;
+        ParticleEffectPlacement source;
+        bool requested=true,running=false;
+        std::vector<GameplaySoundEvent> sounds;
+    };
+    std::map<uint64_t,AttachedEffect> attachedEffects;
+    void updateAttachedEffects();
+    // Only stages with an active sound or visual need a removal check.
+    // A wreck's ArmorState can remain allocated after its last update.
+    struct ArmorEffectStage {
+        ArmorSoundSelection sound;
+        ArmorParticleSelection visual;
+        bool initialized=false,committed=false,tracked=false;
+    };
+    std::map<std::pair<size_t,size_t>,std::shared_ptr<ArmorEffectStage>> armorEffects;
+    void retireArmorEffects(size_t replacing=SIZE_MAX);
+    struct WearableEffects {
+        struct Source {size_t child;uint64_t owner;};
+        std::vector<Source> sources;
+        uint64_t kit=0;
+        float remaining=0;
+        bool seen=false,firing=false,active=false;
+    };
+    bool hasWearableEffects=false;
+    std::map<std::pair<size_t,size_t>,WearableEffects> wearableEffects;
+    void updateWearableEffects(float dt);
     void updateEngineEffects();
-    struct ActiveEffect { uint64_t id=0;std::vector<GameplaySoundEvent> sounds; };
+    struct ActiveEffect {
+        struct Sound { GameplaySoundEvent event;M4 relative; };
+        uint64_t id=0;
+        std::vector<Sound> sounds;
+    };
     std::map<std::pair<bool,uint64_t>,ActiveEffect> active;
     uint64_t serial=uint64_t(3)<<60;
     std::function<void(uint64_t,M4,std::optional<bool>)> moveSound;

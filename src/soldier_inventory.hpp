@@ -11,8 +11,15 @@ struct SoldierKitPartDefinition {
     size_t sourceLine=0;
     int copyLinksCount=0;
     std::shared_ptr<const ActiveKitProperties> active;
+    std::vector<std::string> soundScripts;
     bool overrideAirMovementInhibitations=false;
-    struct Child {std::string name,type,geometry;M4 relative=matrix_identity_float4x4;};
+    struct Child {
+        std::string name,type,geometry;
+        M4 relative=matrix_identity_float4x4;
+        size_t parent=SIZE_MAX;
+        unsigned variants=0,option=0;
+        std::map<std::string,std::string> spawnProperties;
+    };
     std::vector<Child> children;
 };
 struct SoldierKitDefinition {
@@ -20,7 +27,7 @@ struct SoldierKitDefinition {
     unsigned team=0;
     float timeToLiveAfterDeath=30; // KitTemplate0xf36ec, authored setter0x82460c.
     std::vector<std::string> weaponIcons;
-    struct WornPart {std::string base;unsigned variants;size_t precedingItems;};
+    struct WornPart {std::string base;unsigned variants;size_t precedingItems;M4 relative=matrix_identity_float4x4;};
     std::vector<WornPart> kitParts;
     std::map<int,std::string> items;
     struct WeaponVariants {std::string base;unsigned count;};
@@ -56,7 +63,9 @@ class SoldierInventory {
     unsigned shells_=0;
     int selected_=-1;
     std::vector<std::string> wornPartNames_;
-    struct ActiveWearable {const SoldierKitPartDefinition* definition;ActiveKitState state;};
+    std::vector<std::vector<uint8_t>> wornChildren_;
+    std::vector<std::pair<const SoldierKitPartDefinition::Child*,M4>> wornSpawns_;
+    struct ActiveWearable {const SoldierKitPartDefinition* definition;ActiveKitState state;size_t slot;};
     std::vector<ActiveWearable> activeParts_;
     std::function<void(int)> selectionObserver_;
     std::function<void(HandWeaponState&)> itemCreated_,itemRemoving_;
@@ -104,7 +113,10 @@ public:
     const SoldierKitDefinition* kit() const{return kit_;}
     int selectedIndex() const{return selected_;}
     const auto& wornPartNames() const{return wornPartNames_;}
+    bool wearingChild(size_t slot,size_t child) const{return wornChildren_.at(slot).at(child)!=0;}
+    const auto& wornSpawns() const{return wornSpawns_;}
     bool hasActiveParts() const{return !activeParts_.empty();}
+    const auto& activeParts() const{return activeParts_;}
     std::optional<float> wornPartHeat() const;
     V3 updateActiveParts(uint64_t actions,uint32_t flags,const std::function<bool()>& room,bool& overrideAirMovement);
     V3 handOffsetTarget() const;

@@ -402,7 +402,7 @@ AiStartupCommandResult ObjectTemplateRegistry::dispatchImpl(const AiStartupComma
             }
         }
         if(!unadmittedSelection_&&active_&&(applyOriginalLandingGearProperty153(*active_,property,c)||
-           applyOriginalRotationalProperty149(*active_,property,c,templateBoolArguments_)))
+           applyOriginalRotationalProperty149(*active_,property,c,templateBoolArguments_,engineArguments_)))
             return {AiStartupCommandStatus::Applied,{}};
         if(property=="name"){
             if(unadmittedSelection_)return {AiStartupCommandStatus::Unsupported,{}};

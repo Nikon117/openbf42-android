@@ -8,7 +8,8 @@ using V=simd::float3;
 float dot(V a,V b){return std::fma(a.z,b.z,std::fma(a.x,b.x,a.y*b.y));}
 float magnitude(V v){return float(std::sqrt(double(dot(v,v))));}
 void finite(V v){demand(std::isfinite(v.x)&&std::isfinite(v.y)&&std::isfinite(v.z),"Nonfinite exit line");}
-bool blocked(ObjectLineBatch::Entry& entry,ObjectNode* excluded,V start,V direction,float length,CollisionTraversalContext& context) {
+bool blocked(ObjectLineBatch::Entry& entry,ObjectNode* excluded,V start,V direction,float length,CollisionTraversalContext& context,
+             std::optional<uint8_t> collisionLod) {
     auto& object=*entry.node;
     // PCOPredicator 0x15a2ec: root exclusion, BFSoldier template exclusion,
     // then required flag mask. There is no separate disabled-bit test here.
@@ -44,14 +45,18 @@ bool blocked(ObjectLineBatch::Entry& entry,ObjectNode* excluded,V start,V direct
         // collider, NOT a LOD/material filter. The final int* is NULL, so
         // 0x2f717c..0x2f719c does NOT exclude material 90. Our nonzero filter
         // represents that all-material branch. Shared collision LOD survives.
-        if(geometry->faces->query(object.worldTransform(),position,step,1))return true;
+        const auto& faces=*geometry->faces;
+        auto hit=collisionLod&&faces.queryLod?faces.queryLod(object.worldTransform(),position,step,1,*collisionLod)
+                                             :faces.query(object.worldTransform(),position,step,1);
+        if(hit)return true;
         position+=step;
     }
     return false;
 }
 }
 bool originalExplosionObjectBlocked(V start,V delta,const std::vector<ObjectNode*>& roots,
-    ObjectNode* excluded,CollisionTraversalContext& context,ObjectLineBatch* batch) {
+    ObjectNode* excluded,CollisionTraversalContext& context,ObjectLineBatch* batch,
+    std::optional<uint8_t> collisionLod) {
     finite(start);finite(delta);float length=magnitude(delta);
     demand(std::isfinite(length),"Exit line magnitude overflow");if(length==0)return false;
     auto direction=delta*(1.f/length);
@@ -79,11 +84,11 @@ bool originalExplosionObjectBlocked(V start,V delta,const std::vector<ObjectNode
         }
         work.prepared=true;
     }
-    for(auto& entry:work.ordered)if(blocked(entry,excluded,start,direction,length,context))return true;
+    for(auto& entry:work.ordered)if(blocked(entry,excluded,start,direction,length,context,collisionLod))return true;
     return false;
 }
 bool restrictedExitLineBlocked(V start,V end,const std::vector<ObjectNode*>& roots,
-    ObjectNode* excluded,CollisionTraversalContext& context) {
-    finite(end);return originalExplosionObjectBlocked(start,end-start,roots,excluded,context);
+    ObjectNode* excluded,CollisionTraversalContext& context,std::optional<uint8_t> collisionLod) {
+    finite(end);return originalExplosionObjectBlocked(start,end-start,roots,excluded,context,nullptr,collisionLod);
 }
 }

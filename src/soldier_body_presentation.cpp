@@ -191,10 +191,19 @@ SoldierBodyVisualModel::SoldierBodyVisualModel(Vfs& v,SoldierVisualDefinition d,
             part.name=soldierVariantName(part,ordinal);part.randomVariants=0;
             auto& variants=definition.rig->resolvedVariants;
             auto it=variants.find(part.name);
-            if(it==variants.end())it=variants.emplace(part.name,resolveSoldierChildVisual(v,part)).first;
+            if(it==variants.end())it=variants.emplace(part.name,resolveSoldierChildVisual(v,part,definition.rig.get())).first;
             part=it->second;
         }
         if(part.firstPerson!=0||part.mesh.empty())continue;
+        if((part.type=="simpleobject"||part.type=="bundle")&&part.skin.empty()){
+            // Random accessories can be rigid StandardMeshes, including empty
+            // alternatives. They have no Skin stream or animation of their own.
+            auto& cache=definition.rig->rigidParts;
+            auto it=cache.find(part.mesh);
+            if(it==cache.end())it=cache.emplace(part.mesh,loadVehicleMesh(v,part.mesh)).first;
+            rigidParts.push_back({part,&it->second});
+            continue;
+        }
         for(unsigned axis=0;axis<4;++axis)
             demand(simd::all(part.relative.columns[axis]==matrix_identity_float4x4.columns[axis]),
                 "Unrecovered soldier body child transform");
@@ -211,7 +220,9 @@ SoldierBodyVisualModel::SoldierBodyVisualModel(Vfs& v,SoldierVisualDefinition d,
             auto& cached=definition.rig->parts;
             auto key=std::make_pair(part.mesh,part.skin);
             auto it=cached.find(key);
-            if(it==cached.end())it=cached.try_emplace(key,loadVehicleMesh(v,part.mesh),decodeTrackSkin(v.read(part.skin)),body.skeleton()).first;
+            if(it==cached.end())try{
+                it=cached.try_emplace(key,loadVehicleMesh(v,part.mesh),decodeTrackSkin(v.read(part.skin)),body.skeleton()).first;
+            }catch(const std::exception& e){throw std::runtime_error(part.skin+" on "+definition.skeleton+": "+e.what());}
             parts.push_back({part,it->second});
         }
     }

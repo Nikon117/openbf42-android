@@ -1,7 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "binary.hpp"
+#include <cmath>
 namespace bf {
+// DivData is also used as a per-channel mask in menu effects. A zero
+// denominator suppresses that channel without invalidating the whole frame.
+inline float menuQuotient(float numerator,float denominator){
+    if(denominator==0.f)return 0.f;
+    const float value=numerator/denominator;
+    return std::isfinite(value)?value:0.f;
+}
 // Data::stringCopy writes through a 256-byte buffer for each picture part.
 // Its last byte is a terminator, including when the source is longer.
 inline void appendMenuPicturePart(std::string& output,const std::string& value){

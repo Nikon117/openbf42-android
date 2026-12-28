@@ -17,6 +17,7 @@ struct PlayerHandOwnership {
     explicit PlayerHandOwnership(int playerId):presentationOwner((uint64_t(1)<<61)|(uint64_t(uint32_t(playerId))<<16)){}
     const uint64_t presentationOwner;
     std::unique_ptr<SoldierInventory> inventory;
+    std::vector<size_t> wornSpawnPoints;
     std::map<int,uint64_t> weaponOwners;
     uint64_t kitOwner=0;
     ObjectNode* kitRoot=nullptr;
@@ -37,7 +38,7 @@ struct PlayerHandOwnership {
     // Preserve player identity and projection ownership across reconfiguration.
     void resetHeldState(){
         const bool local=zoom.localSoldier;
-        inventory.reset();weaponOwners.clear();kitOwner=0;kitRoot=nullptr;
+        inventory.reset();weaponOwners.clear();wornSpawnPoints.clear();kitOwner=0;kitRoot=nullptr;
         pickupClock={};dropSort={};selection={};weaponIcons.clear();
         zoom={};zoom.localSoldier=local;recoil={};sounds.clear();world.reset();
         presentedItem.clear();presentedSlot=-1;wasActive=false;actionIndex.reset();

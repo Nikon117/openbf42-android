@@ -23,7 +23,13 @@ SoldierPreviewInput movementInput(const AiPlayerInput& input){
 }
 }
 void JeepLiveWorld::validateIndependentEquipment(const SoldierPlayerOwner& owner,bool allowReload){
-    demand(owner.hand.inventory&&owner.hand.inventory->kit()&&owner.hand.inventory->selectedItem(),"Independent controlled actor lacks its own authored Kit");
+    demand(owner.hand.inventory&&owner.hand.inventory->kit(),"Independent controlled actor lacks its own authored Kit");
+    if(!owner.hand.inventory->selectedItem()){
+        const auto& inv=*owner.hand.inventory;
+        std::string message="Missing initial selection in "+inv.kit()->name;
+        for(const auto& [slot,item]:inv.items())message+=" "+std::to_string(slot)+"="+item->definition().name+"("+std::to_string(item->firearms().totalAmmo())+")";
+        throw std::runtime_error(message);
+    }
     for(const auto& [slot,item]:owner.hand.inventory->items()){
         (void)slot;const auto& state=item->firearms();
         demand(allowReload||(!state.delayedFirePending()&&state.fireRemaining()<=0&&state.ejectRemaining()<=0&&state.reloadRemaining()<=0&&state.hideRemaining()<=0),
@@ -114,6 +120,7 @@ void JeepLiveWorld::killedIndependentPlayer(int id){
         demand(owner->soldier()&&owner->controlledObject()==&owner->soldier()->state().object,"Independent death lost its on-foot controlled object");
         PlayerFreeCamera::validateDeath(owner->controlledObject()->worldTransform(),owner->soldier()->state().physics.velocity);
     }
+    if(owner->soldier())presentSoldierDeath(*owner->soldier());
     dropIndependentPlayerKit(*owner);respawnClock.killed(owner->player);
     if(playerScored)playerScored(id,owner->player.team,owner->soldier()->deathScoreEvent());
     // killPlayer0x3f4b24..78 changes controlled PCO before its later manager

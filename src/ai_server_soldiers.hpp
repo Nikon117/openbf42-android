@@ -48,7 +48,8 @@ public:
     AiServerSoldiers(Vfs& assets,const Terrain& terrain,const SoldierSpawnCatalog& spawns,
             SoldierPlayerOwners& players,ObjectIdentityRegistry& ids,AiKitRegistry& aiKits,
             AiLiveInformationWorld& live,const AiPathfindingSetup& path,ParticleRandom& random,
-            const std::function<uint32_t()>& word,AiServerSoldierWorldSources services,const VehicleModels* placedModels=nullptr);
+            const std::function<uint32_t()>& word,AiServerSoldierWorldSources services,const VehicleModels* placedModels=nullptr,
+            const std::vector<AiStartupCommand>& roundTemplates={});
     ~AiServerSoldiers();
     AiServerSoldiers(const AiServerSoldiers&)=delete;
     std::unique_ptr<SoldierPreview> create(const IndependentSoldierSpawn&);
@@ -59,6 +60,7 @@ public:
     void removeVehicle(VehicleCollisionGraph&);
     void unbindHostedKits(){kits_.unbindHostedKitWorld(players_);}
     JeepLiveWorld& inventoryWorld(){return kits_;}
+    const auto& geometryDeclarations()const{return inventory_.geometryDeclarations;}
     void bindProjectileEvents(std::vector<AiRegisteredBot*>,AiMainConstruction&,std::function<float()> uniform,JeepLiveWorld* local=nullptr);
     void giveVirtualDamage(const AiServerDamageHit&,AiServerPlacedSpawnWorld&);
     void equip(SoldierPlayerOwner&,const std::string&);

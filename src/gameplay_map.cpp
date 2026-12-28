@@ -250,7 +250,7 @@ GameplayMapFrame paintGameplayMap(const GameplayMapProfile& profile,const SpawnM
         }
     }
     if(spawn)for(const auto& group:groups)if(group.active&&group.team==player.team){
-        icon(frame,map,state,level.groupDot,group.position,16,0,{1,1,1,1},full);
+        icon(frame,map,state,group.icon.empty()?level.groupDot:group.icon,group.position,16,0,{1,1,1,1},full);
         if(group.id==chosen)icon(frame,map,state,level.selectedGroupRing,group.position,16,0,{1,1,1,1},full);
     }
     // The small map frame is painted last, after markers, only below 0.1.

@@ -374,7 +374,7 @@ public:
         for(auto& [name,p]:m.weapons.projectiles)for(auto& n:p.model.nodes)
             for(auto& s:n.soundScripts)bank.load(m.assets,s,"");
         try{
-            auto catalog=AmbientSoundCatalog::load(m.assets,m.scene,bank,&m.vehicles);
+            auto catalog=AmbientSoundCatalog::load(m.assets,m.scene,bank,&m.vehicles,languages,m.world->playerState().team);
             ambient=std::make_unique<AmbientSoundState>(std::move(catalog),m.scene);
         }catch(const std::exception& e){LOGI("Environment audio: %s",e.what());}
         auto random=[this]{return rng.next();};
@@ -437,6 +437,7 @@ public:
                 game->remove(it->second.owner);it=moving.erase(it);
             }
         }
+        if(flags)flags->frame(m.camera.columns[3].xyz,*game);
         if(ambient)try{
             ambient->frame(m.camera.columns[3].xyz,*game);
             if(advanced)ambient->frameVehicles(*m.world,*game);

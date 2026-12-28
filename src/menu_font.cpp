@@ -2,6 +2,10 @@
 #include "menu_font.hpp"
 #include "game_mods.hpp"
 #include "binary.hpp"
+#ifdef __ANDROID__
+#include "frame_workers.hpp"
+#endif
+#include <type_traits>
 #include <sstream>
 #include <cmath>
 
@@ -42,6 +46,38 @@ Image decodeMenuTGA(const Bytes& b) {
         auto blue=r.u8(),green=r.u8(),red=r.u8();uint8_t alpha=bits==32?r.u8():255;return {red,green,blue,alpha};
     };
     Image out{width,height,Bytes(size_t(width)*height*4)};size_t written=0,total=size_t(width)*height;
+    if(type==2&&bits>=24){
+        // Uncompressed true-color rows are independent. Check the full
+        // payload once, then convert BGR(A) in contiguous spans. Keep the
+        // retail vertical origin and ignore the horizontal descriptor bit.
+        r.need(total*(bits/8));
+        const auto* pixels=b.data()+r.p;
+        auto convert=[&](auto channels){
+            constexpr size_t stride=decltype(channels)::value;
+            auto rows=[&](size_t begin,size_t end){
+                for(size_t y=begin;y<end;++y){
+                    const auto* src=pixels+y*width*stride;
+                    auto* dst=out.rgba.data()+((descriptor&0x20)?y:height-1-y)*width*4;
+                    for(size_t x=0;x<width;++x){
+                        dst[4*x]=src[stride*x+2];dst[4*x+1]=src[stride*x+1];
+                        dst[4*x+2]=src[stride*x];dst[4*x+3]=stride==4?src[stride*x+3]:255;
+                    }
+                }
+            };
+#ifdef __ANDROID__
+            if(auto* pool=FrameWorkers::current();pool&&height>=8&&total>=65536&&
+                    pool->allows(FrameWorkers::Stage::Texture)){
+                pool->run(FrameWorkers::Stage::Texture,height,std::max(1u,height/16),
+                    1+unsigned(total/131072),rows);
+                return;
+            }
+#endif
+            rows(0,height);
+        };
+        if(bits==32)convert(std::integral_constant<size_t,4>{});
+        else convert(std::integral_constant<size_t,3>{});
+        return out;
+    }
     auto put=[&](const std::array<uint8_t,4>& p){
         demand(written<total,"Menu TGA packet exceeds image");size_t y=written/width,x=written%width;
         // 0x22c78c honors vertical origin for uncompressed images. The retail
@@ -85,8 +121,11 @@ MenuFont MenuFont::load(Vfs& v,const std::string& name,const std::string& langua
     auto file=canonical(name);if(file.rfind("font/",0)==0)file=file.substr(5);
     demand(file.size()>4&&file.substr(file.size()-4)==".dif","Menu font requires original DIF metrics");
     std::string path="font/"+canonical(language)+"/"+file;if(!v.contains(path))path="font/"+file;
-    auto out=parseDIF(v.text(path));out.source=path;out.texture=path.substr(0,path.size()-4)+".tga";
-    out.atlas=decodeMenuTGA(v.read(out.texture));
+    auto out=parseDIF(v.text(path));out.source=path;
+    const auto stem=path.substr(0,path.size()-4);
+    const bool dds=v.contains(stem+".dds");
+    out.texture=stem+(dds?".dds":".tga");
+    out.atlas=dds?decodeDDS(v.read(out.texture)):decodeMenuTGA(v.read(out.texture));
     // Retail standard6 declares 256x256 but ships a 256x72 atlas. charPaint
     // reads loaded texture dimensions; authored UV endpoints may exceed them.
     out.atlasWidth=out.atlas.width;out.atlasHeight=out.atlas.height;return out;

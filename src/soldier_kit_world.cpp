@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "soldier_kit_world.hpp"
+#include "geometry_reference.hpp"
 #include "soldier_kit_geometry.hpp"
 #include "collision_transform.hpp"
 #include "level_object_scripts.hpp"
@@ -123,6 +124,7 @@ std::shared_ptr<SoldierKitGeometryCatalog> SoldierKitGeometryCatalog::load(Vfs& 
     }
     for(const auto& file:originalAiObjectConOrder("",files,false))
         demand(console.run({file}),("Cannot read Kit geometry declarations in "+file).c_str());
+    runLevelStaticObjects(assets,assets.levelPrefix(),console);
     result->diagnostics=std::move(console.diagnostics);
     for(const auto& diagnostic:result->diagnostics) {
         const auto& message=diagnostic.message;
@@ -137,7 +139,12 @@ std::optional<SoldierKitGeometryDefinition> SoldierKitGeometryCatalog::resolve(
     const Vfs& assets,const std::string& name)const {
     const auto id=canonical(name);
     if(auto entry=definitions.find(id);entry!=definitions.end())return entry->second;
-    if(id.empty()||id=="none"||id.find(':')!=std::string::npos||id.find("..")!=std::string::npos)return {};
+    if(id.empty()||id=="none"||id.find("..")!=std::string::npos)return {};
+    if(id.find(':')!=std::string::npos){
+        if(auto file=implicitStandardMeshFile(assets,assets.levelPrefix(),id))
+            return SoldierKitGeometryDefinition{"standardmesh",*file,id};
+        return {};
+    }
     // Preserve the declaration (including scale) when only separators vary.
     if(auto it=spellings_.unique.find(compactAssetId(id));it!=spellings_.unique.end()){
         if(it->second.empty())return {};
@@ -187,20 +194,29 @@ std::optional<SoldierKitGeometryDefinition> SoldierKitGeometryCatalog::resolve(
 }
 std::shared_ptr<const SoldierKitWorldGeometry> SoldierKitWorldGeometry::load(Vfs& assets,
     const std::string& source,const std::map<std::string,std::string>& properties,
-    std::shared_ptr<const SoldierKitGeometryCatalog> declarations) {
-    auto declared=properties.find("geometry");demand(declared!=properties.end(),(source+": Kit lacks root geometry").c_str());
+    std::shared_ptr<const SoldierKitGeometryCatalog> declarations,std::vector<std::string>* warnings) {
+    const auto declared=properties.find("geometry");
     if(!declarations)declarations=SoldierKitGeometryCatalog::load(assets);
-    if(canonical(declared->second)=="none"){
+    if(declared==properties.end()||canonical(declared->second)=="none"){
         // Inventory-only kits have a root and item children but no pickup mesh.
         auto out=std::make_shared<SoldierKitWorldGeometry>();
         out->source=source;out->declarations=std::move(declarations);return out;
     }
     const auto found=declarations->resolve(assets,declared->second);
     demand(bool(found),(source+": Missing Kit root geometry provider "+declared->second).c_str());
-    const auto& definition=*found;demand(definition.type=="standardmesh"&&!definition.file.empty(),(source+": Unsupported Kit root geometry class "+definition.type).c_str());
-    auto out=std::make_shared<SoldierKitWorldGeometry>();out->mesh=resolveGeometryFile(assets,assets.levelPrefix(),definition.file);
+    const auto& definition=*found;const bool tree=definition.type=="treemesh";
+    demand((tree||definition.type=="standardmesh")&&!definition.file.empty(),(source+": Unsupported Kit root geometry class "+definition.type).c_str());
+    auto out=std::make_shared<SoldierKitWorldGeometry>();out->mesh=resolveGeometryFile(assets,assets.levelPrefix(),definition.file,tree);
     out->source=definition.source;out->scale=definition.scale;
     out->declarations=std::move(declarations);
+    if(!assets.contains(out->mesh)){
+        // A missing mesh does not remove a Kit's inventory or pickup root.
+        // Leave collision geometry unbound. Present but malformed meshes
+        // still go through normal decoding and validation below.
+        if(warnings)warnings->push_back(definition.source+":"+std::to_string(definition.line)+
+            ": Missing Kit geometry file "+originalArchivePath(out->mesh)+" for "+source);
+        out->mesh.clear();return out;
+    }
     if(auto i=properties.find("sethascollisionphysics");i!=properties.end())out->collisionPhysics=std::stoi(i->second)!=0;
     out->geometry=loadVehicleMesh(assets,out->mesh);return out;
 }

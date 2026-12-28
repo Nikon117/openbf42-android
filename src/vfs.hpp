@@ -14,7 +14,29 @@ struct LevelScriptMode {
     uint32_t gameplay=2;
     std::optional<std::string> readProperty(const std::string& lowerName)const;
 };
+// Registered script strings are distinct from the localized menu text.
+// They belong to the activated mod, even when it inherits a map.
+struct CustomGameProperties {
+    std::string displayName,version,url,description;
+    using Field=std::string CustomGameProperties::*;
+    static Field field(const std::string& lowerName);
+    std::optional<std::string> readProperty(const std::string& lowerName)const;
+};
+class LevelScriptContext final : public LevelScriptMode {
+    friend class GameModActivation;
+    CustomGameProperties mod_;
+public:
+    // Assigning a new role/ruleset must not clear the mounted mod. Copying
+    // the full context (e.g. a scoped asset view) copies both.
+    using LevelScriptMode::operator=;
+    std::string serverName;
+    std::optional<std::string> readProperty(const std::string& lowerName)const;
+};
+struct SoldierSourceCache;
+struct SoldierObjectSources;
 class Vfs {
+    friend std::shared_ptr<const SoldierObjectSources> soldierObjectSources(Vfs&);
+    std::shared_ptr<SoldierSourceCache> soldierSources_;
     struct Location { size_t archive,entry; };
     mutable std::vector<std::unique_ptr<Archive>> archives_;
     mutable std::vector<std::filesystem::path> paths_;
@@ -38,7 +60,7 @@ class Vfs {
     friend class LevelTexturePaths;
     mutable std::map<std::string,std::vector<std::string>> levelTextureDirectories_;
 public:
-    LevelScriptMode levelScriptMode;
+    LevelScriptContext levelScriptMode;
     // Set only by the active compatibility module for this level. A console
     // includes these defaults in its outer scope before running declarations.
     std::string levelScriptDefaults;

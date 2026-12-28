@@ -5,6 +5,7 @@
 #include "mesh_landscape.hpp"
 #include "finite_water_surface.hpp"
 #include "scene.hpp"
+#include "scenery_collision.hpp"
 #include "conquest.hpp"
 #include "dds.hpp"
 #include "player.hpp"
@@ -739,6 +740,49 @@ int main() {
                 check(mode.settings.authoredTickets[1]==75&&mode.settings.authoredTickets[2]==95);
             }
         });
+        test("Level roster follows nested mode branches and preserves the first registered slot",[&] {
+            write(scriptsFixture({
+                {"bf1942/game/init.con","Game.setNumberOfTickets 1 100\nGame.setNumberOfTickets 2 100\nGame.setTicketLostPerMin 1 5\nGame.setTicketLostPerMin 2 5\n"},
+                {"test/init.con","game.setKit 2 5 Original\nGame.setBeforeSpawnCameraPosition 12/34/56\nGame.setTeamSkin 1 First\n"},
+                {"test/conquest.con","run mode/kits v_arg1\n"},
+                {"test/mode/kits.con","game.setTeamSkin 1 Duplicate\ngame.setKit 2 5 Duplicate\nGame.gamePlayMode -> v_mode\nif v_mode == GPM_COOP\ninclude coop.inc\nelse\ngame.setKit 1 0 Regular\ngame.setTeamSkin 2 RegularSkin\nendif\n"},
+                {"test/mode/coop.inc","game.setTeamSkin 2 CoopSkin\ngame.setKit 1 1 CoopKit\ngame.setBeforeSpawnCameraPosition 2 12/34/56\n"}
+            }));
+            bf::Vfs assets;assets.mount(path);
+            const auto init=bf::LevelSoldierRoster::loadInit(assets,"test");
+            check(init->skins.size()==1&&init->kits.size()==1);
+            for(unsigned rules:{4u,2u}){
+                assets.levelScriptMode.gameplay=rules;
+                const auto mode=bf::ConquestCatalog::loadScript(assets,"test","conquest.con");
+                const auto& roster=*mode.roster;
+                check(roster.skins.size()==2&&roster.kits.size()==2);
+                check(roster.skins.at(1)=="First"&&roster.kits.at({2,5})=="Original");
+                check(roster.skins.at(2)==(rules==4?"CoopSkin":"RegularSkin"));
+                check(roster.kits.at({1,rules==4?1:0})==(rules==4?"CoopKit":"Regular"));
+                check(rules==4?roster.cameras.at(2).z==56:roster.cameras.empty());
+            }
+        });
+        test("Missing single-player declarations use only the selected local layout, never co-op rules",[&] {
+            write(scriptsFixture({
+                {"bf1942/game/init.con","Game.setNumberOfTickets 1 100\nGame.setNumberOfTickets 2 100\nGame.setTicketLostPerMin 1 5\nGame.setTicketLostPerMin 2 5\n"},
+                {"test/init.con","rem map\n"},
+                {"test/singleplayeraxis.con","run singleplayer/controlpointtemplates\nrun singleplayer/objectspawntemplates\nrun singleplayer/objectspawns\nrun singleplayer/controlpoints\nGame.setTimeLimit 44\n"},
+                {"test/singleplayerallied.con","game.setTeamSkin 2 Allied\ngame.setKit 2 3 Own\n"},
+                {"test/coop.con","Game.setTimeLimit 85\nrun SinglePlayer/Kits\nGame.GameMode -> v_mode\nif v_mode == GMSingle\nrun SinglePlayer/Chosen/ControlPointTemplates\nrun SinglePlayer/Chosen/ObjectSpawnTemplates\nrun SinglePlayer/Chosen/ObjectSpawns\nrun SinglePlayer/Chosen/ControlPoints\nendif\n"},
+                {"test/singleplayer/kits.con","game.setTeamSkin 1 Soldier\ngame.setKit 1 0 Scout\n"},
+                {"test/singleplayer/chosen/controlpointtemplates.con","ObjectTemplate.create ControlPoint Objective\n"},
+                {"test/singleplayer/chosen/controlpoints.con","Object.create Objective\nObject.absolutePosition 2/3/4\n"},
+                {"test/singleplayer/chosen/objectspawntemplates.con","rem templates\n"},
+                {"test/singleplayer/chosen/objectspawns.con","rem vehicles\n"}
+            }));
+            bf::Vfs files;files.mount(path);
+            files.levelScriptMode.role=bf::LevelScriptMode::Role::Single;
+            const auto mode=bf::ConquestCatalog::loadScript(files,"test","SinglePlayerAxis.con");
+            check(mode.supplementalScripts.size()==5&&mode.roster->kits.at({1,0})=="Scout");
+            check(mode.settings.timeLimitSeconds==44&&mode.points.size()==1&&mode.points.front().position.y==3);
+            const auto other=bf::ConquestCatalog::loadScript(files,"test","SinglePlayerAllied.con");
+            check(other.supplementalScripts.empty()&&other.roster->kits.size()==1&&other.roster->kits.at({2,3})=="Own");
+        });
         test("Conquest run unwinds unfinished host branches at file end",[&] {
             write(scriptsFixture({
                 {"bf1942/game/init.con","Game.setNumberOfTickets 1 100\nGame.setNumberOfTickets 2 100\nGame.setTicketLostPerMin 1 5\nGame.setTicketLostPerMin 2 5\n"},
@@ -772,6 +816,49 @@ int main() {
                 check(simd_equal(scene.objects[2*i+1].world,childPose));
                 check(simd_equal(scene.instances[2*i+1].matrix,childPose));
             }
+        });
+        test("meshless scenery collides through its selected LOD only",[&] {
+            const auto bytes=meshWithCollision({collisionFixture()});
+            write(scriptsFixture({
+                {"standardmesh/fixture.sm",std::string(bytes.begin(),bytes.end())},
+                {"objects/fixture/geometries.con","GeometryTemplate.create StandardMesh mesh\nGeometryTemplate.file fixture\n"},
+                {"objects/fixture/objects.con",
+                 "LodSelectorTemplate.create DistCompareSelector range\n"
+                 "ObjectTemplate.create SimpleObject prop\nObjectTemplate.geometry mesh\n"
+                 "ObjectTemplate.create Bundle wall\nObjectTemplate.geometry mesh\nObjectTemplate.addTemplate prop\n"
+                 "ObjectTemplate.create LodObject detail\nObjectTemplate.lodSelector range\nObjectTemplate.addTemplate wall\n"
+                 "ObjectTemplate.addTemplate prop\n"
+                 "ObjectTemplate.create Bundle building\nObjectTemplate.hasCollisionPhysics 1\n"
+                 "ObjectTemplate.addTemplate detail\nObjectTemplate.setPosition 3/0/0\n"
+                 "ObjectTemplate.create Bundle nested\nObjectTemplate.setHasCollisionPhysics 1\n"
+                 "ObjectTemplate.addTemplate prop\nObjectTemplate.addTemplate detail\n"
+                 "ObjectTemplate.create SimpleObject disabled\nObjectTemplate.geometry mesh\nObjectTemplate.hasCollisionPhysics 0\n"
+                 "ObjectTemplate.create LodObject offDetail\nObjectTemplate.addTemplate disabled\n"
+                 "ObjectTemplate.create Bundle off\nObjectTemplate.hasCollisionPhysics 1\nObjectTemplate.addTemplate offDetail\n"},
+                {"test/init.con","rem level init\n"},
+                {"test/staticobjects.con","Object.create building\nObject.absolutePosition 10/0/0\n"
+                                          "Object.create nested\nObject.create off\nObject.create wall\n"}
+            }));
+            bf::Vfs assets;assets.mount(path);const auto scene=bf::Scene::load(assets,"test");
+            check(scene.instances.size()==8&&scene.colliders.size()==2);
+            check(scene.colliders[0].sceneInstance==0&&scene.colliders[1].sceneInstance==3);
+            check(scene.colliders[0].low.x==13&&scene.colliders[0].high.x==13);
+            for(size_t i=0;i<scene.instances.size();++i)
+                check(scene.instances[i].collisionEnabled==(i==0||i==3));
+        });
+        test("placed collision includes all levels and applies mesh scale once",[&] {
+            bf::Mesh mesh;
+            const auto bytes=collisionFixture();
+            bf::Reader reader{bytes};
+            mesh.collisionLods.emplace_back();
+            mesh.collisionLods.push_back(bf::readCollisionMesh(reader,bytes.size()));
+            mesh.bounds={{-.1f,-.1f,-.1f},{.1f,.1f,.1f}};
+            uint32_t selection=0;
+            auto binding=bf::bindSceneryCollision(mesh,selection,{.5f,1.5f,2.f});
+            check(binding->geometry.radius()==5.f);
+            const auto hit=binding->faces.queryLod(quarterTurn(),bf::V3{10,21.125f,29},bf::V3{0,0,2},1,1);
+            check(hit&&simd::length(hit->point-bf::V3{10,21.125f,30})<.0001f&&selection==0);
+            check(!binding->faces.queryLod(quarterTurn(),bf::V3{10,21.75f,29},bf::V3{0,0,2},1,1));
         });
         test("vehicle child position and rotation use the original component extraction",[&] {
             write(scriptsFixture({

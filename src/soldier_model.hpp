@@ -35,11 +35,21 @@ struct SoldierAiHierarchyNode {
 };
 class AnimatedBundleModel;
 class SoldierSkeletonCollision;
+// Source paths follow the same registration order as the object loader.
+// A named body may also define its own variant of a shared component.
+struct SoldierObjectSources {
+    std::map<std::string,std::vector<std::string>> declarations,soldiers;
+};
+std::shared_ptr<const SoldierObjectSources> soldierObjectSources(Vfs&);
+struct SoldierKitGeometryCatalog;
 struct SoldierRigResources {
+    std::shared_ptr<const SoldierObjectSources> sources;
+    std::shared_ptr<const SoldierKitGeometryCatalog> geometryDeclarations;
     std::shared_ptr<const SkeletalPose> restPose;
     std::shared_ptr<const SoldierSkeletonCollision> initialCollision;
     std::unordered_map<std::string,BoneAnimation> clips;
     std::map<std::pair<std::string,std::string>,SkinnedMesh> parts;
+    std::map<std::string,Mesh> rigidParts;
     std::map<std::string,SoldierVisualPart> resolvedVariants;
     std::map<std::string,std::shared_ptr<const AnimatedBundleModel>> faces;
     size_t availableBytes=16*1024*1024;

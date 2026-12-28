@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "environment.hpp"
 #include "level_textures.hpp"
+#include "standard_mesh_material.hpp"
 #include "binary.hpp"
 #include "console_vector.hpp"
 #include "console_reused_float.hpp"
@@ -156,7 +157,13 @@ AiStartupCommandResult LevelRenderSettings::command(const AiStartupCommand& comm
         catch(const std::exception& e){return {AiStartupCommandStatus::Rejected,e.what()};}
         return {AiStartupCommandStatus::Applied,{}};
     }
-    const bool viewDistance=key=="game.setviewdistance";
+    if(key=="game.setlightmaps"||key=="game.lightmaps"){
+        if(command.args.size()!=1)return {AiStartupCommandStatus::Rejected,"Game.lightmaps requires a bool"};
+        try{objectLightmaps=OriginalConsoleBoolArgument{}.extract(command.args.front());}
+        catch(const std::exception& e){return {AiStartupCommandStatus::Rejected,e.what()};}
+        return {AiStartupCommandStatus::Applied,{}};
+    }
+    const bool viewDistance=key=="game.setviewdistance"||key=="game.viewdistance";
     if(!viewDistance){
         if(key.rfind("renderer.",0)!=0)return {};
         key.erase(0,9);
@@ -197,32 +204,41 @@ void LevelRenderSettings::applyTo(WorldFog& target,StandardMeshLighting& lights)
     for(size_t i=0;i<mapLighting.size();++i)if(assignedLighting[i])
         lights.*mapLighting[i].field=lighting.*mapLighting[i].field;
 }
-StandardMeshLighting StandardMeshLighting::load(Vfs& assets,const std::string& prefix) {
-    StandardMeshLighting result;
+LevelRenderSettings LevelRenderSettings::load(Vfs& assets,const std::string& prefix) {
+    LevelRenderSettings result;bool foundStart=false,foundEnd=false;
     AiStartupConsole console([&](const std::string& path)->std::optional<std::string>{
         const auto file=canonical(std::filesystem::path(path).lexically_normal().generic_string());
         if(assets.contains(file))return assets.text(file);return {};
     },[&](const AiStartupCommand& command){
         auto key=canonical(command.name);
-        if(key=="sky.sunlightdirectionvec"&&command.args.size()==1)result.sunDirection=vector(command.args.front());
-        if(key.rfind("renderer.",0)==0&&command.args.size()==1){
-            key.erase(0,9);
-            if(key.rfind("set",0)==0)key.erase(0,3);
-            for(const auto& property:mapLighting)if(property.name==key){
-                const auto rgb=mapColorArgument(command.args.front());
-                result.*property.field=property.field==&StandardMeshLighting::globalAmbient?packedMapColor(rgb):rgb;
-            }
+        if((key=="sky.sunlightdirectionvec"||key=="sky.setsunlightdirectionvec")&&command.args.size()==1)
+            result.lighting.sunDirection=vector(command.args.front());
+        if(key=="weather.initweather")result.weatherCommands.clear();
+        else if(key.rfind("wpart.",0)==0&&!command.args.empty())result.weatherCommands.push_back(command);
+        if(key.rfind("water.",0)==0&&!command.args.empty()){
+            if(key.rfind("water.set",0)==0)key.erase(6,3);
+            result.waterScript+=key;
+            for(const auto& arg:command.args){result.waterScript+=' ';result.waterScript+=arg;}
+            result.waterScript+='\n';
+        }else if(result.command(command).status==AiStartupCommandStatus::Applied){
+            if(key=="renderer.fogstart"||key=="renderer.setfogstart")foundStart=true;
+            if(key=="renderer.fogend"||key=="renderer.setfogend")foundEnd=true;
         }
         return AiStartupCommandResult{AiStartupCommandStatus::Applied,{}};
     });
     console.readProperty=[&](const std::string& name){return assets.levelScriptMode.readProperty(name);};
+    console.constant=originalAiStartupConstant;
     console.relativePaths=true;console.run({canonical(prefix)+"/init.con"});
+    if(!result.assignedFogEnable&&foundStart&&foundEnd)result.fog.enabled=true;
     // RenderSetup negates/normalizes the sun, and MacApplyLightSettings
     // negates the directional light again when supplying GL_POSITION.
-    const auto length=simd::length_squared(result.sunDirection);
+    const auto length=simd::length_squared(result.lighting.sunDirection);
     if(std::fabs(length-1.f)>=1.1920928955078125e-7f)
-        result.sunDirection=std::fabs(length)<1.1920928955078125e-7f?simd::float3{0,0,0}:result.sunDirection/float(std::sqrt(double(length)));
+        result.lighting.sunDirection=std::fabs(length)<1.1920928955078125e-7f?simd::float3{0,0,0}:result.lighting.sunDirection/float(std::sqrt(double(length)));
     return result;
+}
+StandardMeshLighting StandardMeshLighting::load(Vfs& assets,const std::string& prefix) {
+    return LevelRenderSettings::load(assets,prefix).lighting;
 }
 simd::float3 StandardMeshLighting::vertexColor(const MeshPart& part,simd::float3 normal,simd::float3 eye,simd::float3 light) const {
     auto unit=[](simd::float3 v){const auto n=simd::length(v);return n>0?v/n:simd::float3{0,0,0};};
@@ -235,21 +251,31 @@ simd::float3 StandardMeshLighting::vertexColor(const MeshPart& part,simd::float3
 }
 WaterAppearance WaterAppearance::load(const std::string& script) {
     auto c=commands(script);WaterAppearance w;
-    auto s=[&](const char* name){return scalar(c.at(std::string("water.")+name));};
-    auto v=[&](const char* name){return vector(c.at(std::string("water.")+name));};
-    auto d=[&](const char* name){return direction(c.at(std::string("water.")+name));};
-    w.layer1=canonical(c.at("water.texlayer1"))+".dds";w.layer2=canonical(c.at("water.texlayer2"))+".dds";w.normalMap=canonical(c.at("water.normalmap"))+".dds";
+    // Single-layer and non-reflective surfaces commonly omit the second
+    // scroll, normal and specular settings. Unset motion is stationary.
+    auto prop=[&](const char* name){return c.find(std::string("water.")+name);};
+    auto s=[&](const char* name){auto i=prop(name);return i==c.end()?0.f:scalar(i->second);};
+    auto v=[&](const char* name){auto i=prop(name);return i==c.end()?V3{0,0,0}:vector(i->second);};
+    auto d=[&](const char* name){auto i=prop(name);return i==c.end()?V2{0,0}:direction(i->second);};
+    auto texture=[&](const char* name){
+        auto i=prop(name);if(i==c.end()||i->second.empty())return std::string{};
+        auto path=canonical(i->second);
+        return std::filesystem::path(path).has_extension()?path:path+".dds";
+    };
+    w.layer1=texture("texlayer1");w.layer2=texture("texlayer2");w.normalMap=texture("normalmap");
+    if(w.layer2.empty())w.layer2=w.layer1;
     w.shallow=c.count("water.shallowcolor")?v("shallowcolor"):simd::float3{1,1,1};
     w.deep=c.count("water.deepcolor")?v("deepcolor"):simd::float3{.3f,.3f,.3f};w.specular=v("specularcolor");
-    const auto& light=c.at("water.lightdirection");
+    const auto light=c.count("water.lightdirection")?c.at("water.lightdirection"):"0/1/0";
     w.light=light.find('/')==light.npos?vector(light):originalConsoleVector3(light);
+    if(simd_length_squared(w.light)==0)w.light={0,1,0};
     w.direction1=d("scrolldirection1");w.direction2=d("scrolldirection2");w.normalDirection=d("scrolldirectionnormalmap");
     w.tile1=s("tilelayer1");w.tile2=s("tilelayer2");w.normalTile=s("tilenormalmap");w.scroll1=s("scrolllayer1");w.scroll2=s("scrolllayer2");w.normalScroll=s("scrollnormalmap");
     // WaterPatch constructor 0x2f0d50 and its vertex reader 0x2f2e04.
     w.alphaDepth=c.count("water.wateralphadepth")?s("wateralphadepth"):1.7f;
     w.colorDepth=c.count("water.watercolordepth")?s("watercolordepth"):5.f;
     w.shallowAlpha=c.count("water.watershallowalpha")?s("watershallowalpha"):0.f;w.streak=s("specularstreakfactor");w.specularEnabled=s("specularenable")!=0;
-    demand(w.alphaDepth>=0&&w.colorDepth>0,"Invalid water depth settings");return w;
+    demand(w.colorDepth>=0,"Invalid water color depth");return w;
 }
 void WaterAppearance::resolveTextures(Vfs& assets,const std::string& levelPrefix) {
     // PatchShaderBuilder setters 0x2ee4bc / 0x2ee730 / 0x2ee9a0 dispatch
@@ -269,9 +295,9 @@ simd::float4 WaterAppearance::vertexColor(float water,float ground) const {
         // 2f2e14..38: positive/zero is capped at 255; at equality, PPC's
         // invalid float-to-word result for 0/0 contributes a zero low byte.
         alpha=alphaDepth==0?(depth>0?255.f:0.f):std::min((depth/alphaDepth)*255.0f,255.0f);
-        float blend=std::min(depth/colorDepth,1.0f);rgb=shallow+(deep-shallow)*blend;}
+        const float blend=colorDepth==0?(depth>0?1.f:0.f):std::min(depth/colorDepth,1.f);rgb=shallow+(deep-shallow)*blend;}
     for(unsigned i=0;i<3;++i)rgb[i]=float(uint8_t(std::clamp(rgb[i]*255.0f,0.0f,255.0f)))/255.0f;
-    return {rgb.x,rgb.y,rgb.z,float(uint8_t(alpha))/255.0f};
+    return {rgb.x,rgb.y,rgb.z,float(uint8_t(originalPpcFctiwz(alpha)))/255.0f};
 }
 std::array<Image,6> WaterAppearance::halfVectorCube() const {
     // setLightDirection / setSpecularStreakFactor 0x2edf98 / 0x2ee050;
@@ -333,16 +359,12 @@ Mesh skyMesh(Vfs& assets,const LevelTexturePaths& levelTextures,const std::strin
              const std::string& overrideTexture={}){
     auto mesh=decodeStandardMesh(assets.read(path));
     auto rs=assets.text(path.substr(0,path.size()-3)+".rs");
-    std::regex sub(R"re(subshader\s+"([^"]+)"\s+"StandardMesh/Default"\s*\{([^}]+)\})re",std::regex::icase),tex(R"re(texture\s+"([^"]+)")re",std::regex::icase);
-    std::map<std::string,std::string> textures;
-    for(std::sregex_iterator i(rs.begin(),rs.end(),sub),end;i!=end;++i){std::smatch match;auto body=(*i)[2].str();demand(canonical(body).find("lighting false")!=std::string::npos,"Unresolved sky lighting");demand(std::regex_search(body,match,tex),"Missing sky texture");textures[canonical((*i)[1].str())]=canonical(match[1].str())+".dds";}
+    // Sky and cloud meshes use the same material flags as other standard
+    // meshes. Leave absent faces transparent instead of painting a fallback.
+    applyStandardMeshMaterialScript(mesh,assets,levelTextures,rs,false);
     for(auto& part:mesh.parts){
-        const auto slot=textures.find(canonical(part.material));
         if(!overrideTexture.empty())part.texture=overrideTexture;
-        else if(slot!=textures.end())part.texture=levelTextures.resolve(assets,slot->second);
-        // Keep each authored face. The clear colour fills just an absent
-        // side of the cube instead of discarding the whole map or sky.
-        if((overrideTexture.empty()&&slot==textures.end())||part.texture.empty()||!assets.contains(part.texture))part.indices.clear();
+        if(part.texture.empty()||!assets.contains(part.texture))part.indices.clear();
     }
     return mesh;
 }
@@ -405,9 +427,12 @@ SkyAppearance SkyAppearance::load(Vfs& assets,const std::string& prefix) {
     script.run({canonical(prefix)+"/init/skyandsun.con"});
     for(const auto& d:script.diagnostics)std::clog<<d.source.file<<":"<<d.source.line<<" "<<d.message<<"\n";
     if(out.meshPath.empty())out.meshPath=snapshot("skybox");
-    if(out.meshPath.empty())throw std::runtime_error("No StandardMesh SkyBox in "+prefix);
-    out.meshPath=skyGeometry(assets,prefix,out.meshPath);
-    out.mesh=skyMesh(assets,levelTextures,out.meshPath);
+    // Some maps provide the backdrop as scenery or use the fog clear
+    // colour. An unbound SkyBox should not suppress separately bound clouds.
+    if(!out.meshPath.empty()){
+        out.meshPath=skyGeometry(assets,prefix,out.meshPath);
+        out.mesh=skyMesh(assets,levelTextures,out.meshPath);
+    }
     for(auto& layer:pending){
         // An unbound Cloud template contributes no mesh. In particular,
         // do not duplicate clouds already placed as map objects.
@@ -464,7 +489,7 @@ WorldFog WorldFog::load(const std::string& script) {
         if(block||key.empty()||key=="rem")continue;
         std::getline(tokens,args);auto first=args.find_first_not_of(" \t");if(first==args.npos)continue;
         args=args.substr(first);while(!args.empty()&&std::isspace(static_cast<unsigned char>(args.back())))args.pop_back();
-        if(key=="game.setviewdistance")fog.setViewDistance(scalar(args));
+        if(key=="game.setviewdistance"||key=="game.viewdistance")fog.setViewDistance(scalar(args));
         else if(key=="renderer.vertexfogenable"||key=="renderer.setvertexfogenable"){fog.enabled=scalar(args)!=0;foundEnable=true;}
         // ConsoleObjects::getConsoleObject (0x39169c) also accepts set<Property>.
         else if(key=="renderer.fogcolorvec"||key=="renderer.setfogcolorvec") {

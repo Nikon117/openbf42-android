@@ -18,7 +18,8 @@ namespace bf {
 std::map<std::string,std::string> terrainProperties(const std::string& text) {
     std::map<std::string,std::string> result;
     std::istringstream lines(text); std::string line;
-    bool block=false;
+    bool block=false,terrain=true;
+    std::map<std::string,bool> geometryTypes;
     while (std::getline(lines,line)) {
         std::istringstream tokens(line); std::string key,value;
         tokens >> key; key=canonical(key);
@@ -30,7 +31,17 @@ std::map<std::string,std::string> terrainProperties(const std::string& text) {
         if (start==std::string::npos) continue;
         value=value.substr(start,value.find_last_not_of(" \t\r")-start+1);
         if (value.size()>=2 && value.front()=='"' && value.back()=='"') value=value.substr(1,value.size()-2);
-        result[key]=value;
+        // A Terrain.con may declare ordinary meshes after the PatchTerrain.
+        // A file or scale setter belongs to its active geometry only.
+        if(key=="geometrytemplate.create"){
+            std::istringstream args(value);std::string type,name;args>>type>>name;
+            terrain=canonical(type)=="patchterrain";
+            geometryTypes[canonical(name)]=terrain;
+        }else if(key=="geometrytemplate.active"){
+            auto it=geometryTypes.find(canonical(value));
+            terrain=it!=geometryTypes.end()&&it->second;
+        }
+        if(terrain||key.rfind("geometrytemplate.",0)!=0)result[key]=value;
     }
     return result;
 }
@@ -145,14 +156,16 @@ Terrain Terrain::load(Vfs& assets,const std::string& level) {
         [&](const std::string& n){return assets.readOriginal(n,false);});
 }
 void Terrain::loadMaterialMap(const Bytes& raw,uint32_t size) {
-    if(size<2||size>4096||size%2||raw.size()!=size_t(size)*size||!std::isfinite(worldSize)||worldSize<size||worldSize>100000||worldSize!=std::floor(worldSize))
+    if(size<2||size>4096||size%2||raw.size()!=size_t(size)*size||!std::isfinite(worldSize)||worldSize<=0||worldSize>100000||worldSize!=std::floor(worldSize))
         throw std::runtime_error("Unsupported terrain material dimensions");
     // PatchTerrain::init, 0x2e49ac..0x2e4b50: two low-nibble IDs per byte.
     Bytes packed(raw.size()/2);
     for(size_t i=0;i<packed.size();++i)packed[i]=uint8_t((raw[i*2]<<4)|(raw[i*2+1]&15));
     packedMaterials=std::move(packed);materialSide=size;
     // Original 0x2e431c uses integer division, then takes its reciprocal.
-    materialScale=1.0f/float(uint32_t(worldSize)/size);
+    // A higher-resolution material layer may have several texels per
+    // metre. Do not truncate a sub-metre texel size to zero.
+    materialScale=size>worldSize?float(size)/worldSize:1.0f/float(uint32_t(worldSize)/size);
 }
 unsigned Terrain::materialAt(float x,float z) const {
     if(!std::isfinite(x)||!std::isfinite(z))throw std::invalid_argument("Non-finite material coordinate");

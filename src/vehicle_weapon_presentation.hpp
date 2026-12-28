@@ -27,7 +27,7 @@ struct VehicleWeaponEvent {
     float effectSelectionAngle=0;
     WeaponEffectParent emitterParent;
     float blastRadius=0;
-    bool pooledChild=false; // Initialized once with the projectile slot, retained on reuse.
+    bool pooledChild=false; // Initialize visibility from the launch pose of a pooled body.
     bool attachToListener=false; // WeaponSoundMove follows the current viewing station.
 };
 inline uint64_t projectileChildEffectOwner(uint64_t projectile,size_t child){
@@ -38,6 +38,14 @@ struct VehicleProjectileVisual {
     std::string projectile;
     M4 world=matrix_identity_float4x4;
     V3 scale={1,1,1};
+    uint32_t activation=0,ageTicks=0;
+    // A projectile can carry a rotating assembly or a selected random
+    // subtree. Only those objects need a snapshot of their child poses.
+    std::vector<M4> childModels;
+    std::shared_ptr<const VehicleModel> variant;
+    const M4& localPose(size_t node,const VehicleModel& model) const {
+        return node&&!childModels.empty()?childModels.at(node-1):model.nodes.at(node).model;
+    }
 };
 struct VehicleProjectileEngineSound {
     uint64_t owner=0;size_t node=0;

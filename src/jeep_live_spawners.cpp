@@ -43,6 +43,10 @@ void JeepLiveWorld::configureVehicleSpawners(int capacity,int players) {
             unusedVehicles.emplace(i,UnusedVehicle{live.get(),p->definition.timeToLive});
         initialVehicleSpawners.emplace(i,vehicleSpawners.size());vehicleSpawners.push_back(std::move(live));
     }
+    for(size_t i=0;i<vehicleCatalog.vehicles.size();++i){
+        const auto& trees=vehicleCatalog.vehicles[i].variantTrees;
+        if(trees&&trees->variantSpawners)registerChildSpawners(i);
+    }
     // A placement is still an ObjectSpawner when its current team has no
     // resolved template and therefore no initial vehicle to adopt. Retain
     // the actual empty slots and initial -1 delay so ControlPoint setTeam /
@@ -166,7 +170,24 @@ size_t JeepLiveWorld::addSpawnedVehicle(std::unique_ptr<VehicleModel> model){
     const size_t id=addVehicle(definition);
     registerVehicleWeapons(id);
     registerVehicleSupplies(id);
-    for(const auto& declaration:modelDefinition(id).spawnChildren) {
+    registerChildSpawners(id);
+    return id;
+}
+JeepLiveWorld::LiveSpawner* JeepLiveWorld::damageSpawner(size_t model,size_t node,const VehicleModels::EffectBindings::Damage& entry){
+    const auto i=vehicleCatalog.damageSpawners.find(entry.name);
+    if(i==vehicleCatalog.damageSpawners.end())return nullptr;
+    auto placement=std::make_shared<VehicleSpawnerPlacement>(*i->second);
+    placement->parentNode=node;placement->parent=modelDefinition(model).spawnPlacement;
+    placement->relative=placementTransform(entry.position,V3{});
+    auto live=std::make_unique<LiveSpawner>(placement,spawnerPlayers,spawnerCapacity);
+    resolveSpawnerTemplates(live->state,vehicleCatalog);
+    live->parent=model;live->damageStage=true;
+    vehicleSpawners.push_back(std::move(live));
+    return vehicleSpawners.back().get();
+}
+void JeepLiveWorld::registerChildSpawners(size_t id){
+    const auto& definition=modelDefinition(id);
+    for(const auto& declaration:definition.spawnChildren) {
         auto placement=std::make_shared<VehicleSpawnerPlacement>(*declaration);
         placement->parent=definition.spawnPlacement;
         auto child=std::make_unique<LiveSpawner>(placement,spawnerPlayers,spawnerCapacity);
@@ -178,7 +199,6 @@ size_t JeepLiveWorld::addSpawnedVehicle(std::unique_ptr<VehicleModel> model){
         demand(child->state.team==placement->team,"Nested spawner lost its authored team");
         vehicleSpawners.push_back(std::move(child));
     }
-    return id;
 }
 const ModItemPlacement* JeepLiveWorld::itemPlacement(const std::string& item,const std::string& projectile){
     if(!itemDeploy)return nullptr;
@@ -350,7 +370,7 @@ void JeepLiveWorld::updateVehicleSpawners(float seconds) {
         // actually expired. A kit hidden in inventory can re-enter play.
         if(live.parent){
             const auto& parent=*bodies[*live.parent];
-            if(!parent.inItemInventory&&(parent.removed()||parent.graph.nodes.front()->object.destroyed)){
+            if(!parent.inItemInventory&&(parent.removed()||(!live.damageStage&&parent.graph.nodes.front()->object.destroyed))){
                 retireSpawner(live);
                 continue;
             }

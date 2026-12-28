@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "vehicle_weapons.hpp"
+#include "vehicle_turret.hpp"
+#include "geometry_reference.hpp"
+#include "template_mask_console.hpp"
 #include "collision_transform.hpp"
 #include "level_object_scripts.hpp"
 #include "console_arguments.hpp"
 #include "console_reused_float.hpp"
+#include "object_rotational149.hpp"
 #include "console_vector.hpp"
 #include "sound_script_path.hpp"
 #include "standard_mesh_material.hpp"
@@ -29,16 +33,22 @@ std::string text(const Properties& p,const std::string& key){auto i=p.find(key);
 V3 vector(std::string s){std::replace(s.begin(),s.end(),'/',' ');std::istringstream in(s);float x,y,z;std::string extra;require(bool(in>>x>>y>>z)&&!(in>>extra),"Invalid weapon vector: "+s);return V3{x,y,z};}
 V3 vector(const Properties& p,const std::string& key){auto i=p.find(key);return i==p.end()?V3{0,0,0}:vector(i->second);}
 struct Definition {std::string name,authoredName,type,source,geometry;Properties properties;std::vector<Placement> children;std::vector<VehicleWeaponDefinition::Muzzle> muzzles;V3 projectilePosition{};std::vector<std::string> sounds;
+    size_t sourceLine=0;
+    uint32_t extraCollisionGroups=0;
     std::map<size_t,unsigned> childVariants;
     std::vector<VehicleWeaponDefinition::SkeletonIKDeclaration> skeletonIK;
-    std::vector<VehicleWeaponDefinition::IgnoredLegacyCommand> ignoredLegacy;std::optional<ObjectSpawnerDefinition> spawner;};
-struct Geometry {std::string type,file;V3 scale={1,1,1};};
+    std::vector<VehicleWeaponDefinition::IgnoredLegacyCommand> ignoredLegacy;std::optional<ObjectSpawnerDefinition> spawner;
+    std::optional<SupplyDepotDefinition> supply;};
+struct Geometry {std::string type,file;V3 scale={1,1,1};std::string skin;};
 // Recovered engine flags and PlayerInput IDs used by the shared physical
 // components. Console expansion is numeric; those components currently retain
 // symbolic bindings, so translate only at this projection's setter boundary.
 const std::map<std::string,std::string> engineConstants{
     {"c_etplane","1"},{"c_etcar","2"},{"c_ettank","6"},
     {"c_etship","9"},{"c_etrocket","17"},{"c_ettorpedo","25"}};
+const std::map<std::string,std::string> gripConstants{
+    {"c_pgfnogrip","0"},{"c_pgfcontactgrip","1"},{"c_pgfrollgrip","2"},{"c_pgfenginegrip","4"},
+    {"c_pgfrollgripwhenoccupied","8"},{"c_pgfdummygrip","32"},{"c_pgfenginedummygrip","36"}};
 const std::map<std::string,std::string> physicalInputConstants{
     {"c_piyaw","0"},{"c_pipitch","1"},{"c_piroll","2"},{"c_pithrottle","3"},
     {"c_pimouselookx","4"},{"c_pimouselooky","5"},{"c_pifire","8"},{"c_pialtfire","23"},{"c_pinone","55"}};
@@ -48,6 +58,9 @@ std::string physicalSymbol(const std::map<std::string,std::string>& values,const
 }
 void forbid(const Properties& p,const std::string& key,float allowed=0){if(p.count(key))require(number(p,key,allowed)==allowed,"Unported vehicle weapon property "+key);}
 void supported(const Properties& p,const std::set<std::string>& keys){for(const auto& [key,value]:p){(void)value;require(keys.count(key),"Unported vehicle weapon property "+key);}}
+bool validMagazineCount(const VehicleWeaponDefinition& w){
+    return w.magazines>0||w.magazines==-1||(w.magazines==0&&w.magazineType==0);
+}
 VehicleWeaponDefinition weapon(const Definition& source,const std::function<bool(const std::string&)>& cameraShakeSupported,VehicleComponentBinding extension){auto p=source.properties;VehicleWeaponDefinition w;w.name=source.name;w.authoredName=source.authoredName;w.source=source.source;w.muzzles=source.muzzles;w.soundScripts=source.sounds;
     w.handheld=source.type=="handfirearms";
     auto viewPosition=[&](const char* key,V3& position){
@@ -129,7 +142,7 @@ VehicleWeaponDefinition weapon(const Definition& source,const std::function<bool
             "setammobarposx","setammobarposy","setammobartextposx","setammobartextposy",
             "setammoicon","setcrosshairtype","setcrosshairicon","sethasmag",
             "mindamage","disttostartlosedamage","disttomindamage",
-            "hasarmor","material","hitpoints","maxhitpoints"})
+            "hasarmor","material","hitpoints","maxhitpoints","grip","setgrip"})
             p.erase(key);
         // The handheld definition preserves these inherited armor fields.
         // The equipped visual has no separately registered collision body;
@@ -160,7 +173,7 @@ VehicleWeaponDefinition weapon(const Definition& source,const std::function<bool
     w.reloadTime=number(p,"reloadtime",1);w.ejectClipTime=number(p,"setejectcliptime",number(p,"ejectcliptime",0));w.autoReload=number(p,"autoreload",0)!=0;
     // 0xeb6c4 initializes autoFire false. True has a separate update-phase
     // Fire(this,nullptr) route at0xe6e18, not ordinary held-input firing.
-    require(number(p,"autofire",0)==0,"Autonomous autoFire update routing is not integrated");
+    w.autoFire=number(p,"autofire",0)!=0;
     const auto disableWhenFired=number(p,"disablewhenfired",0);
     require(disableWhenFired==0||disableWhenFired==1,"Unported disableWhenFired bool value");
     w.disableWhenFired=disableWhenFired!=0;
@@ -170,6 +183,12 @@ VehicleWeaponDefinition weapon(const Definition& source,const std::function<bool
     w.velocityDependentOnHeat=number(p,"setvelocitydependentonheat",number(p,"velocitydependentonheat",0))!=0;
     w.startUnloaded=number(p,"setstartunloaded",number(p,"startunloaded",0))!=0;
     w.reloadOnlyWhenEmpty=number(p,"setallowreloadonemptycliponly",0)!=0;
+    if(p.count("inputreload")){
+        const float value=number(p,"inputreload",24);
+        require(value>=-1&&value<=56&&std::trunc(value)==value,"Invalid firearm reload input");
+        w.reloadInput=int(value);
+        p.erase("inputreload");
+    }
     w.recoilSpeed=number(p,"recoilspeed",0);w.recoilSize=number(p,"recoilsize",1);
     w.firingAcceleration=number(p,"setfireingforce",number(p,"fireingforce",0));
     w.fireInCameraDof=number(p,"fireincameradof",0)==1;
@@ -182,13 +201,14 @@ VehicleWeaponDefinition weapon(const Definition& source,const std::function<bool
         // Console substitution supplies the original numeric input enum. Keep
         // this component's existing symbolic runtime representation.
         const auto value=text(p,"setinputfire");
-        w.input=value=="8"?"c_pifire":value=="23"?"c_pialtfire":value;
+        w.fireInput=VehicleTurretInput::channel(value);
+        require(w.fireInput>=8,"Analog axis bound to a firearm trigger");
+        w.input=w.fireInput==8?"c_pifire":w.fireInput==23?"c_pialtfire":value;
     }
-    require(w.input=="c_pifire"||w.input=="c_pialtfire","Unported weapon input "+w.input);
     w.emptyItem=w.magazineSize==0&&extension&&extension(w.name.c_str(),"","emptyitem");
     w.repairAction=w.handheld&&w.magazineType==1&&(w.name=="repairpack"||canonical(text(p,"aitemplate"))=="repairpackai"||
         (extension&&extension(w.name.c_str(),"","itemrepair")));
-    require((w.magazines>0||w.magazines==-1)&&(w.magazineSize>0||w.magazineSize==-1||w.emptyItem),"Invalid original vehicle magazine configuration");require(w.roundsPerSecond>0,"Nonpositive original firing rate");
+    require(validMagazineCount(w)&&(w.magazineSize>0||w.magazineSize==-1||w.emptyItem),"Invalid original vehicle magazine configuration");require(w.roundsPerSecond>0,"Nonpositive original firing rate");
     require(w.reloadTime>=0&&w.ejectClipTime>=0,"Negative weapon reload/eject duration");
     require(w.handheld||w.ejectClipTime==0,"Mounted clip-ejection parent-message routing is not integrated");
     for(auto key:{"selfdestroy","sethasrecoilforce","type"})forbid(p,key);
@@ -200,16 +220,8 @@ VehicleWeaponDefinition weapon(const Definition& source,const std::function<bool
     // existing zero initialization and preserve the authored cooldown.
     return w;
 }
-VehicleProjectileDefinition projectile(const Definition& source,VehicleComponentBinding extension){const auto& p=source.properties;VehicleProjectileDefinition d;d.name=source.name;d.source=source.source;
-    for(const auto& [key,value]:p)if(key.find("collisiongroup")!=std::string::npos){
-        auto mask=canonical(value);
-        require(key=="addtocollisiongroup"&&extension&&extension(d.name.c_str(),mask.c_str(),"collisiongroup"),
-            "Authored projectile collision-group override is not recovered");
-        if(auto constant=originalAiStartupConstant(mask))mask=*constant;
-        size_t used=0;auto bits=std::stoul(mask,&used);
-        require(used==mask.size()&&bits<=UINT32_MAX,"Invalid additional collision group");
-        d.collisionGroups|=uint32_t(bits);
-    }
+VehicleProjectileDefinition projectile(const Definition& source){const auto& p=source.properties;VehicleProjectileDefinition d;d.name=source.name;d.source=source.source;
+    d.collisionGroups|=source.extraCollisionGroups;
     if(p.count("timetolive"))d.lifetime=ParticleDistribution::parse(p.at("timetolive"));
     d.startEffect=text(p,"starteffecttemplate");d.endEffect=text(p,"endeffecttemplate");d.networkableInfo=text(p,p.count("setnetworkableinfo")?"setnetworkableinfo":"networkableinfo");
     d.useMMOnEndEffect=number(p,"setusemmonendeffect",number(p,"usemmonendeffect",0))!=0;
@@ -239,21 +251,44 @@ bool supportsLocalPooledProjectileBody(const VehicleProjectileDefinition& d){
     if(!d.pointPhysics&&!d.model.nodes.empty()&&extension&&d.lifetime.kind==ParticleDistribution::None&&!d.lifetime.signedValue&&
         ((d.sticky&&d.onTimeEffect&&extension(d.name.c_str(),"","contactattachment"))||
          extension(d.name.c_str(),"","persistentbody")))return true;
-    if(d.pointPhysics||d.sticky||!d.onTimeEffect||d.lifetime.kind!=ParticleDistribution::None||d.lifetime.signedValue||
+    // The same terminal message resets a timed body without detonating it
+    // when hasOnTimeEffect is false (originalProjectileMessage below).
+    if(d.pointPhysics||d.lifetime.kind!=ParticleDistribution::None||d.lifetime.signedValue||
         d.model.nodes.empty()||(!d.childEffects.empty()&&!d.poolSpriteChildren)||!d.model.spawnChildren.empty())return false;
     // spawnMultipleObjects0x3e5abc constructs/initializes the whole template
     // once. createProjectile0xea080 reuses that same graph; collision flags
     // do not select a separate pooling path. The existing full-body solver
     // owns these nonvisual floating components throughout activation/reset.
-    for(size_t i=1;i<d.model.nodes.size();++i){const auto& node=d.model.nodes[i];
-        if(node.type!="floatingbundle"||node.parent!=0||!node.mesh.empty()||!node.soundScripts.empty())return false;
+    for(size_t i=1;i<d.model.nodes.size();++i){
+        const auto& node=d.model.nodes[i];
+        if(node.parent<0||size_t(node.parent)>=i)return false;
+        if(node.type=="floatingbundle"&&node.parent==0&&node.mesh.empty()&&node.soundScripts.empty())continue;
+        // Static attachments share the parent's lifetime. They do not add
+        // a physics body, independent sound source or local spawn lifecycle.
+        auto enabled=[&](const char* key){return node.properties.count(key)&&node.scalar(key)!=0;};
+        if(enabled("hasmobilephysics"))return false;
+        // Collision and response on a rigid child use the owning body.
+        // Require its actual mesh for contact tracing across pool resets.
+        const bool rigid=node.type=="simpleobject"||node.type=="bundle"||node.type=="obstacle";
+        if((enabled("hascollisionphysics")||enabled("hasresponsephysics"))&&(!rigid||node.mesh.empty()))return false;
+        if(node.type=="supplydepot")continue;
+        if(!node.soundScripts.empty()||(!rigid&&node.type!="animatedbundle"&&node.type!="rotationalbundle"))return false;
     }
     return true;
 }
 VehicleWeaponCatalog VehicleWeaponCatalog::load(Vfs& assets,const VehicleModels& models,const std::function<bool(const std::string&)>& cameraShakeSupported,SceneAiHierarchies* missingHierarchy,bool remoteStations){VehicleWeaponCatalog out;std::map<std::string,Definition> objects;std::map<std::string,Geometry> geometries;std::map<std::string,std::string> invalid;
     std::set<std::string> geometryOnlyMeshes,networkableDeclarations;
-    OriginalConsoleBoolArgument listenerArgument;
+    OriginalConsoleBoolArgument listenerArgument,springInvisible;
+    std::map<std::string,float> engineArguments;
     std::map<std::string,OriginalConsoleBoolArgument> spawnBoolArguments;
+    // ObjectTemplate.active can override a reference in a different file.
+    // Keep the last successful write separate from the target declaration.
+    std::map<std::pair<std::string,std::string>,AiStartupSource> referenceOrigins;
+    auto origin=[&](const Definition& gun,const std::string& property){
+        const auto it=referenceOrigins.find({gun.name,property});
+        if(it==referenceOrigins.end())return gun.source+":"+std::to_string(gun.sourceLine);
+        return it->second.file+":"+std::to_string(it->second.line);
+    };
     std::string active,geometry;int activeMember=0;
     auto read=[&](const AiStartupCommand& command){
             const auto& file=command.source.file;const auto line=command.source.line;
@@ -266,7 +301,10 @@ VehicleWeaponCatalog VehicleWeaponCatalog::load(Vfs& assets,const VehicleModels&
                 // ObjectTemplateManager0x18e78c: preserve the existing object
                 // and its invalid-state evidence; duplicate creation clears active.
                 if(objects.count(name)){active.clear();return;}
-                active=name;Definition definition;definition.name=active;definition.authoredName=args[1];definition.type=canonical(args[0]);definition.source=file;if(definition.type=="objectspawner")definition.spawner.emplace();objects.emplace(active,std::move(definition));
+                active=name;Definition definition;definition.name=active;definition.authoredName=args[1];definition.type=canonical(args[0]);definition.source=file;definition.sourceLine=line;
+                if(definition.type=="objectspawner")definition.spawner.emplace();
+                if(definition.type=="supplydepot")definition.supply.emplace();
+                objects.emplace(active,std::move(definition));
             }
             else if(key=="objecttemplate.active"){require(args.size()==1,"ObjectTemplate.active requires a name");active=canonical(value);if(!objects.count(active))active.clear();}
             else if(key=="geometrytemplate.create"){
@@ -276,8 +314,30 @@ VehicleWeaponCatalog VehicleWeaponCatalog::load(Vfs& assets,const VehicleModels&
             }
             else if(key=="geometrytemplate.active"){require(args.size()==1,"GeometryTemplate.active requires a name");geometry=canonical(value);if(!geometries.count(geometry))geometry.clear();}
             else if(key=="geometrytemplate.file"&&!geometry.empty()&&!args.empty()){require(args.size()==1,"GeometryTemplate.file requires a path");geometries.at(geometry).file=canonical(value);}
+            else if(key=="geometrytemplate.setskin"&&!geometry.empty()&&args.size()==1){geometries.at(geometry).skin=canonical(args.front());}
             else if(key=="geometrytemplate.scale"&&!geometry.empty()){require(args.size()==1,"GeometryTemplate.scale requires a vector");geometries.at(geometry).scale=originalGeometryTemplateScale(value);}
             else if(!active.empty()&&key.rfind("objecttemplate.",0)==0){auto& o=objects.at(active);std::string prop=key.substr(15);
+                if(o.type=="engine"&&projectOriginalEngineScalar149(prop,command,engineArguments,o.properties,out.consoleWarnings))return;
+                if(o.type=="spring"){
+                    // Projectile components use the same suspension and contact
+                    // readers as vehicles. Keep aliases in script execution order.
+                    const auto field=originalObjectTemplateMember(prop);
+                    if(field=="strength"||field=="damping"||field=="grip"||field=="createinvisible"){
+                        originalConsoleArgumentCount(args.size(),0,1);
+                        if(args.empty())return;
+                        if(field=="grip")o.properties["grip"]=physicalSymbol(gripConstants,value);
+                        else if(field=="createinvisible")o.properties["createinvisible"]=springInvisible.extract(value)?"1":"0";
+                        else o.properties["set"+std::string(field)]=value;
+                        return;
+                    }
+                }
+                if(prop=="addtocollisiongroup"){
+                    originalConsoleArgumentCount(args.size(),1,1);
+                    o.extraCollisionGroups|=TemplateMaskConsole::parse(key,args.front()).bits;
+                    return;
+                }
+                if(o.type=="spawnpoint"&&prop=="setspawnid")originalConsoleArgumentCount(args.size(),1,1);
+                if(prop=="setmaterial")prop="material";
                 if(o.type=="firearms"||o.type=="handfirearms"){
                     const auto field=originalObjectTemplateMember(prop);
                     // The console rejects a command on the wrong template
@@ -286,13 +346,45 @@ VehicleWeaponCatalog VehicleWeaponCatalog::load(Vfs& assets,const VehicleModels&
                         field=="changeweaponwhennoammo"||prop=="setturndev"||prop=="setspeeddev"||
                         prop=="setmiscdev"||prop=="setdevmod"))
                         throw OriginalConsoleRejectedCommand("Requires HandFireArms or item interface");
-                    if(field=="gravitymodifier"||field=="timetolive")
+                    // Win32 validators 0x4dc7a0 and 0x4d8b00 query the
+                    // Projectile (0x9495) and FireArmsBundle (0x9499)
+                    // interfaces. A plain gun implements neither of them.
+                    if(field=="gravitymodifier"||field=="timetolive"||field=="material2")
                         throw OriginalConsoleRejectedCommand("Method is not active on a FireArms template");
-                    if(field=="inputfire"||field=="networkableinfo"||field=="soldiercameraposition"||
-                       field=="soldierzoomposition"||field=="zoomfov"||field=="hasmag"){
+                    if(field=="fireallatonce")throw OriginalConsoleRejectedCommand("Requires FireArmsBundle");
+                    if(prop=="settracertemplate"){
+                        originalConsoleArgumentCount(args.size(),2,2);
+                        referenceOrigins[{active,prop}]=command.source;
+                    }
+                    if(field=="visibledummyprojectiletemplate"||field=="projectiletemplate"||
+                       field=="projectile2template"||field=="numofmag"||field=="magsize"){
                         originalConsoleArgumentCount(args.size(),0,1);
                         if(args.empty())return;
-                        prop=(field=="inputfire"||field=="networkableinfo"?"set":"")+std::string(field);
+                        if(field!="magsize"&&(field!="numofmag"||value=="0"))
+                            referenceOrigins[{active,std::string(field)}]=command.source;
+                        o.properties[std::string(field)]=value;
+                        return;
+                    }
+                    if(o.type=="handfirearms"&&(field=="crosshairicon"||field=="crosshairtype")){
+                        originalConsoleArgumentCount(args.size(),0,1);
+                        if(args.empty())return;
+                        prop="set"+std::string(field);
+                    }
+                    // Handheld child selection is performed once by the
+                    // inventory at construction, then shared by both views.
+                    if(o.type=="handfirearms"&&prop=="setrandomgeometries"){
+                        const auto child=originalTemplateChildMember(args,activeMember,o.children.size());
+                        if(!child)return;
+                        const auto count=std::stoi(args.front());
+                        require(count>=0&&count<256,"Invalid handheld variant count");
+                        if(count)o.childVariants[*child]=unsigned(count);else o.childVariants.erase(*child);
+                        return;
+                    }
+                    if(field=="inputfire"||field=="inputreload"||field=="networkableinfo"||field=="soldiercameraposition"||
+                       field=="soldierzoomposition"||field=="zoomfov"||field=="hasmag"||field=="asynchronyfire"||field=="allowreloadonemptycliponly"){
+                        originalConsoleArgumentCount(args.size(),0,1);
+                        if(args.empty())return;
+                        prop=(field=="inputfire"||field=="networkableinfo"||field=="asynchronyfire"||field=="allowreloadonemptycliponly"?"set":"")+std::string(field);
                     }
                 }
                 if(prop=="attachtolistener"||prop=="setattachtolistener"||prop=="getattachtolistener"){
@@ -333,13 +425,16 @@ VehicleWeaponCatalog VehicleWeaponCatalog::load(Vfs& assets,const VehicleModels&
                         ": command unavailable for "+o.type+" (requires RotationalBundleTemplate)");return;
                 }
                 if((o.type=="firearms"||o.type=="handfirearms")&&
-                    (prop=="visibledummyprojectiletemplate"||prop=="setvisibledummyprojectiletemplate"||
-                     prop=="autofire"||prop=="setautofire"||prop=="disablewhenfired"||prop=="setdisablewhenfired"||prop=="hasmag"||prop=="sethasmag"||
+                    (prop=="autofire"||prop=="setautofire"||prop=="disablewhenfired"||prop=="setdisablewhenfired"||prop=="hasmag"||prop=="sethasmag"||
                      prop=="fireonce"||prop=="setfireonce"||prop=="altfireonce"||prop=="setaltfireonce"||prop=="magtype"||prop=="setmagtype"||prop=="guiindex"||prop=="setguiindex")){
                     // Registered properties have zero-argument getters and
                     // one-argument setters; a getter must not replace a value.
                     originalConsoleArgumentCount(args.size(),0,1);if(args.empty())return;
                     if(prop.rfind("set",0)==0)prop=prop.substr(3);
+                }
+                if(o.supply&&o.supply->command(prop,value)){
+                    o.properties[prop]=value;
+                    return;
                 }
                 if(o.spawner){
                     const auto field=originalObjectTemplateMember(prop);
@@ -354,6 +449,9 @@ VehicleWeaponCatalog VehicleWeaponCatalog::load(Vfs& assets,const VehicleModels&
                 if(prop=="addtemplate"){
                     originalConsoleArgumentCount(args.size(),1,1);
                     o.children.push_back({canonical(args.front())});activeMember=int(o.children.size())-1;
+                }else if(prop=="removetemplate"){
+                    if(args.size()==1)if(auto member=removeTemplateChild(canonical(args.front()),activeMember,o.children))
+                        remapChildMetadata(*member,o.childVariants,o.skeletonIK);
                 }else if(prop=="setactivetemplate")selectTemplateChild(args,activeMember,o.children.size());
                 else if(o.type=="projectile"&&prop=="setrandomgeometries"&&!o.children.empty()){
                     auto child=originalTemplateChildMember(args,activeMember,o.children.size());
@@ -392,14 +490,20 @@ VehicleWeaponCatalog VehicleWeaponCatalog::load(Vfs& assets,const VehicleModels&
                     // min/maxDeviation have no bindings; forceOnExplosion's
                     // validator requires ProjectileTemplate (0x133128).
                     o.ignoredLegacy.push_back({prop,value,int(o.children.size())-1,file,line});}
-                else {if(prop=="geometry")o.geometry=canonical(value);
-                    if(prop=="loadsoundscript")o.sounds.push_back(originalSoundScriptPath(file,value));
+                else {
+                    // The original console reports unknown names and proceeds with
+                    // the next line. Keep registered but unimplemented properties
+                    // visible to the strict projection check below.
+                    if((o.type=="firearms"||o.type=="handfirearms")&&!originalObjectTemplateMethod(prop))
+                        throw OriginalConsoleRejectedCommand("Unknown ObjectTemplate method");
+                    if(prop=="geometry")o.geometry=canonical(value);
+                    if(prop=="loadsoundscript")o.sounds.push_back(objectSoundScriptPath(assets,file,value));
                     if(prop=="sethasmobilephysics"||prop=="sethascollisionphysics"||prop=="sethasresponsephysics")prop=prop.substr(3);
                     // Console property registration accepts the plain key;
                     // getConsoleObject also strips a supplied set prefix.
                     // Normalize at execution time so authored overrides retain
                     // their original order when both spellings are present.
-                    if(prop=="sethaspointphysics"||prop=="setvisibledummyprojectiletemplate")prop=prop.substr(3);
+                    if(prop=="sethaspointphysics")prop=prop.substr(3);
                     if((o.type=="firearms"||o.type=="handfirearms")&&prop=="addrootspeed")prop="setaddrootspeed";
                     if((o.type=="firearms"||o.type=="handfirearms")&&(prop=="setfireonce"||prop=="setaltfireonce"||prop=="setmagtype"||prop=="setguiindex"))prop=prop.substr(3);
                     if((o.type=="engine"||o.type=="wing")&&prop=="setenginetype")value=physicalSymbol(engineConstants,value);
@@ -423,25 +527,35 @@ VehicleWeaponCatalog VehicleWeaponCatalog::load(Vfs& assets,const VehicleModels&
     };
     console.projectCommand=[&](const std::string& key){
         if(key=="include"||key=="objecttemplate.create"||key=="objecttemplate.active"||key=="geometrytemplate.create"||key=="geometrytemplate.active"||key=="networkableinfo.createnewinfo")return true;
-        if(key=="geometrytemplate.file"||key=="geometrytemplate.scale")return !geometry.empty();
+        if(key=="geometrytemplate.file"||key=="geometrytemplate.scale"||key=="geometrytemplate.setskin")return !geometry.empty();
         if(key.rfind("objecttemplate.",0)!=0||active.empty())return false;
         const auto& type=objects.at(active).type;
         // Preserve graph/AI metadata for every parent class. Full properties
         // belong only to the component families this weapon projection reads.
-        if(key=="objecttemplate.addtemplate"||key=="objecttemplate.setactivetemplate"||key=="objecttemplate.aitemplate"||key=="objecttemplate.setposition"||key=="objecttemplate.setrotation"||key=="objecttemplate.geometry")return true;
+        if(key=="objecttemplate.addtemplate"||key=="objecttemplate.removetemplate"||key=="objecttemplate.setactivetemplate"||key=="objecttemplate.aitemplate"||key=="objecttemplate.setposition"||key=="objecttemplate.setrotation"||key=="objecttemplate.geometry")return true;
+        // Rigid attachments can provide surfaces and collision groups even
+        // when the projectile root supplies all mobile physics.
+        if(type=="bundle"||type=="obstacle"){
+            const auto field=originalObjectTemplateMember(std::string_view(key).substr(15));
+            return field=="hasmobilephysics"||field=="hascollisionphysics"||field=="hasresponsephysics"||
+                field=="haspointphysics"||field=="material"||field=="cullradiusscale"||
+                key=="objecttemplate.addtocollisiongroup"||key=="objecttemplate.loadsoundscript";
+        }
         // Full-physics Projectile children are independently constructed
         // components, just as vehicle children are. Keeping only their type
         // and placement loses EngineTemplate/WingTemplate inputs before the
         // shared physics factories ever see them (e.g. original Katyusha).
         // Retain their authored commands in this ordered execution stream;
         // component capability validation remains in their actual factories.
-        return type=="firearms"||type=="handfirearms"||type=="projectile"||type=="simpleobject"||type=="effectbundle"||type=="emitter"||type=="spriteparticle"||type=="animatedbundle"||type=="lodobject"||type=="engine"||type=="wing"||type=="floatingbundle"||type=="objectspawner";
+        return type=="firearms"||type=="handfirearms"||type=="projectile"||type=="simpleobject"||type=="effectbundle"||type=="emitter"||type=="spriteparticle"||type=="animatedbundle"||type=="lodobject"||type=="engine"||type=="wing"||type=="floatingbundle"||type=="objectspawner"||
+            type=="rotationalbundle"||type=="supplydepot"||type=="spring"||type=="spawnpoint";
     };
     // Game::load runs level Init object scripts before the sorted .con stream.
     // Do not reset manager active state at file boundaries or execute includes twice.
     runLevelObjectScripts(assets,assets.levelPrefix(),console);
     std::vector<AiObjectConEntry> files;for(const auto& file:assets.names())if(file.rfind("objects/",0)==0)files.push_back({file,true});
     for(const auto& file:originalAiObjectConOrder("",files,false))require(console.run({file}),"Cannot read weapon declarations in "+file);
+    runLevelStaticObjects(assets,assets.levelPrefix(),console);
     for(const auto& diagnostic:console.diagnostics){
         auto message=diagnostic.source.file+":"+std::to_string(diagnostic.source.line)+": "+diagnostic.message;
         (diagnostic.originalError?out.consoleWarnings:out.issues).push_back(std::move(message));
@@ -455,7 +569,8 @@ VehicleWeaponCatalog VehicleWeaponCatalog::load(Vfs& assets,const VehicleModels&
         if(auto ai=object.properties.find("aitemplate");ai!=object.properties.end())it->second.aiTemplate=ai->second;
         for(const auto& child:object.children)it->second.children.push_back(child.name);
     }
-    auto aiVisualChildRadius=[&](const Definition& source)->std::optional<float>{
+    auto aiVisualChildRadius=[&](const Definition& source,const VehicleModel& model,
+                                 const std::vector<ParticleEffectPlacement>& effects)->std::optional<float>{
         // The existing ParticleScene evaluates the water depth interval and
         // projects emitted sprites/meshes onto the surface during updates.
         // Neither property changes the initial bounds of the empty emitter.
@@ -489,41 +604,76 @@ VehicleWeaponCatalog VehicleWeaponCatalog::load(Vfs& assets,const VehicleModels&
             float squared=std::fma(p.z,p.z,std::fma(p.x,p.x,p.y*p.y));
             return static_cast<float>(std::sqrt(static_cast<double>(squared)));
         };
-        float radius=0;
-        for(const auto& placement:source.children){
-            const auto& bundle=objects.at(placement.name);
-            // These physical children are present in the actual shared graph
-            // and bounds traversal; this proof concerns omitted visual nodes.
-            if(bundle.type=="wing"||bundle.type=="engine"||bundle.type=="spring"||bundle.type=="floatingbundle"||
-               bundle.type=="simpleobject"||bundle.type=="rotationalbundle"||bundle.type=="animatedbundle"||
-               bundle.type=="supplydepot"||bundle.type=="bundle"||bundle.spawner)continue;
-            if(!rigid(placement)||bundle.type!="effectbundle"||!inert(bundle,bundleKeys))return {};
-            // EffectBundle construction samples TTL even without a creation
-            // message. Omitted inactive children must not skip a random draw.
-            if(const auto ttl=bundle.properties.find("timetolive");ttl!=bundle.properties.end()){
-                try {const auto distribution=ParticleDistribution::parse(ttl->second);
-                    if(distribution.kind!=ParticleDistribution::None||distribution.signedValue)return {};
-                }catch(const std::exception&){return {};}
+        auto atParent=[&](const Definition& parent)->std::optional<float>{
+            float radius=0;
+            for(const auto& placement:parent.children){
+                const auto& bundle=objects.at(placement.name);
+                // These physical children are present in the actual shared graph
+                // and bounds traversal; this proof concerns omitted visual nodes.
+                if(bundle.type=="wing"||bundle.type=="engine"||bundle.type=="spring"||bundle.type=="floatingbundle"||
+                   bundle.type=="simpleobject"||bundle.type=="rotationalbundle"||bundle.type=="animatedbundle"||
+                   bundle.type=="supplydepot"||bundle.type=="bundle"||bundle.type=="obstacle"||
+                   bundle.type=="spawnpoint"||bundle.spawner)continue;
+                if(!rigid(placement)||bundle.type!="effectbundle"||!inert(bundle,bundleKeys))return {};
+                // EffectBundle construction samples TTL even without a creation
+                // message. Omitted inactive children must not skip a random draw.
+                if(const auto ttl=bundle.properties.find("timetolive");ttl!=bundle.properties.end()){
+                    try {const auto distribution=ParticleDistribution::parse(ttl->second);
+                        if(distribution.kind!=ParticleDistribution::None||distribution.signedValue)return {};
+                    }catch(const std::exception&){return {};}
+                }
+                // BObject constructs flags 0x02090400 with boundsDirty set.
+                // The first query of a geometry-free leaf therefore returns 0.
+                float bundleRadius=0;
+                for(const auto& child:bundle.children){const auto& emitter=objects.at(child.name);
+                    if(!rigid(child)||emitter.type!="emitter"||!emitter.children.empty()||!inert(emitter,emitterKeys))return {};
+                    // A sound-only bundle can use an empty startAtCreation
+                    // emitter. ParticleEffects does not schedule a target for it.
+                    const auto name=text(emitter.properties,"template");
+                    const auto target=objects.find(name);
+                    // Emitter ctor892b8/init89484 and start-message8af80 do not
+                    // construct the target. A mesh Particle is first constructed
+                    // by ordinary handleUpdate, after the AI initializer has read
+                    // bounds and queued this temporary projectile's destruction.
+                    if(!name.empty()&&(target==objects.end()||(target->second.type!="spriteparticle"&&target->second.type!="particle")))return {};
+                    bundleRadius=std::max(bundleRadius,offsetLength(child.position));
+                }
+                radius=std::max(radius,offsetLength(placement.position)+bundleRadius);
             }
-            // BObject constructs flags 0x02090400 with boundsDirty set.
-            // The first query of a geometry-free leaf therefore returns 0.
-            float bundleRadius=0;
-            for(const auto& child:bundle.children){const auto& emitter=objects.at(child.name);
-                if(!rigid(child)||emitter.type!="emitter"||!emitter.children.empty()||!inert(emitter,emitterKeys))return {};
-                const auto target=objects.find(text(emitter.properties,"template"));
-                // Emitter ctor892b8/init89484 and start-message8af80 do not
-                // construct the target. A mesh Particle is first constructed
-                // by ordinary handleUpdate, after the AI initializer has read
-                // bounds and queued this temporary projectile's destruction.
-                if(target==objects.end()||(target->second.type!="spriteparticle"&&target->second.type!="particle"))return {};
-                bundleRadius=std::max(bundleRadius,offsetLength(child.position));
+            return radius;
+        };
+        auto radius=atParent(source);
+        if(!radius)return {};
+        // A nested emitter is anchored to its immediate body. Accumulate
+        // the offsets in the same child-to-root order as the physical graph.
+        std::set<size_t> visited;
+        for(const auto& effect:effects){
+            if(!effect.parentNode||!visited.insert(effect.parentNode).second)continue;
+            auto child=atParent(objects.at(model.nodes.at(effect.parentNode).name));
+            if(!child)return {};
+            for(size_t n=effect.parentNode;n;){
+                const auto& node=model.nodes.at(n);
+                *child+=offsetLength(node.relative.columns[3].xyz);
+                n=size_t(node.parent);
             }
-            radius=std::max(radius,offsetLength(placement.position)+bundleRadius);
+            *radius=std::max(*radius,*child);
         }
         return radius;
     };
     auto effects=[&](const Definition& source){std::vector<ParticleEffectPlacement> out;
-        for(const auto& c:source.children){const auto& child=objects.at(c.name);if(child.type=="effectbundle"||child.type=="emitter")out.push_back({c.name,placementTransform(c.position,c.rotation,c.scale)});}
+        for(size_t n=0;n<source.children.size();++n){
+            // A variant prefix is not a template. Its selected LOD branch is
+            // owned by HandheldModel, independently of fixed muzzle effects.
+            if(source.type=="handfirearms"&&source.childVariants.count(n))continue;
+            const auto& c=source.children[n];
+            const auto child=objects.find(c.name);
+            if(child==objects.end()){
+                if(source.type!="handfirearms")throw std::runtime_error("Unresolved projectile or weapon child "+c.name+" on "+source.name);
+                continue;
+            }
+            if(child->second.type=="effectbundle"||child->second.type=="emitter")
+                out.push_back({c.name,placementTransform(c.position,c.rotation,c.scale)});
+        }
         return out;};
     auto creationEffects=[&](const std::vector<ParticleEffectPlacement>& children){std::vector<ParticleEffectPlacement> out;
         for(const auto& placement:children){const auto& bundle=objects.at(placement.effect);
@@ -538,13 +688,19 @@ VehicleWeaponCatalog VehicleWeaponCatalog::load(Vfs& assets,const VehicleModels&
         }return out;};
     auto model=[&](const std::string& root,bool invisiblePoint,bool decorativeDummy=false,const Definition* resolved=nullptr,std::vector<ParticleEffectPlacement>* nested=nullptr){VehicleModel result;result.name=root;
         result.componentBinding=models.componentBinding;
-        std::function<void(const std::string&,int,M4,unsigned)> add=[&](const std::string& name,int parent,M4 relative,unsigned depth){require(depth<32,"Recursive projectile model");if(invalid.count(name))throw std::runtime_error(invalid.at(name));const auto& source=objects.at(name);VehicleNode node;node.name=name;node.type=source.type;node.source=source.source;node.parent=parent;node.relative=relative;node.properties=source.properties;node.soundScripts=source.sounds;
+        std::function<void(const std::string&,int,M4,unsigned)> add=[&](const std::string& name,int parent,M4 relative,unsigned depth){require(depth<32,"Recursive projectile model");if(invalid.count(name))throw std::runtime_error(invalid.at(name));const auto& source=objects.at(name);VehicleNode node;node.name=name;node.type=source.type;node.source=source.source;node.parent=parent;node.relative=relative;node.properties=source.properties;node.soundScripts=source.sounds;node.supply=source.supply;
             if(source.type=="effectbundle"||source.type=="emitter"){
-                if(parent>0&&nested&&models.componentBinding&&models.componentBinding(root.c_str(),name.c_str(),"attachedvisual"))
-                    nested->push_back({name,relative,size_t(parent)});
-                else require(parent==0,"Projectile visual child on an articulated component is not recovered");
+                if(parent==0)return;
+                require(parent>0&&nested,"Projectile visual child requires a physical parent");
+                const auto& owner=result.nodes.at(size_t(parent));
+                const bool rigid=(owner.type=="obstacle"||owner.type=="bundle"||owner.type=="simpleobject")&&
+                    (!owner.properties.count("hasmobilephysics")||owner.scalar("hasmobilephysics")==0);
+                require(rigid||(models.componentBinding&&models.componentBinding(root.c_str(),name.c_str(),"attachedvisual")),
+                    "Projectile visual child on an articulated component is not recovered");
+                nested->push_back({name,relative,size_t(parent)});
                 return;
             }
+            node.collisionGroups=source.extraCollisionGroups;
             if(source.type=="projectile"){
                 // ProjectileTemplate constructor0x15cfb4..15cfc4 enables
                 // collision, response, mobile and point physics. The shared graph consumes
@@ -556,26 +712,37 @@ VehicleWeaponCatalog VehicleWeaponCatalog::load(Vfs& assets,const VehicleModels&
                 node.properties.emplace("haspointphysics","1");
             }
             node.model=parent<0?relative:originalMatrixMultiply(relative,result.nodes.at(size_t(parent)).model);
-            const auto geometry=geometries.find(source.geometry);
+            auto geometry=geometries.find(source.geometry);
+            if(geometry==geometries.end()&&!source.geometry.empty()){
+                if(auto file=implicitStandardMeshFile(assets,assets.levelPrefix(),source.geometry))
+                    geometry=geometries.emplace(source.geometry,Geometry{"standardmesh",*file}).first;
+            }
             if(!source.geometry.empty()&&geometry==geometries.end())
                 out.consoleWarnings.push_back(source.source+": "+source.name+": unresolved geometry "+source.geometry);
             // ProjectileTemplate::setGeometry 0x15d030 and the inherited
             // SimpleObject constructor keep the object when geometry is absent.
-            if(geometry!=geometries.end()){const auto& g=geometry->second;require(g.type=="standardmesh"||g.type=="animatedmesh","Unported projectile geometry "+g.type);const auto path=resolveGeometryFile(assets,assets.levelPrefix(),g.file);
+            // A zero-size SimpleGeom is an invisible point marker. Keep the
+            // projectile, collision material and effects without an SM lookup.
+            if(geometry!=geometries.end()&&geometry->second.type=="simplegeom"&&
+               simd_length_squared(geometry->second.scale)==0)geometry=geometries.end();
+            if(geometry!=geometries.end()){const auto& g=geometry->second;
+                const bool tree=g.type=="treemesh";
+                require(tree||g.type=="standardmesh"||g.type=="animatedmesh","Unported projectile geometry "+g.type);
+                const auto path=resolveGeometryFile(assets,assets.levelPrefix(),g.file,tree);
                 const auto material=path.substr(0,path.size()-3)+".rs";
                 if(decorativeDummy&&!assets.contains(path)){
                     // This SimpleObject contributes no collision, response or
                     // live projectile. Retain its show/hide state even when
                     // the installed mod supplies no cosmetic mesh to draw.
                     out.consoleWarnings.push_back(name+": missing visible dummy mesh "+path);
-                }else if(invisiblePoint&&parent<0&&!assets.contains(material)){
+                }else if(!tree&&invisiblePoint&&parent<0&&!assets.contains(material)){
                     // Retail Browning/MG42 bullet geometry has no RS. Its
                     // authored invisible flag clears render flags0x802 at
                     // activate0x15b680. Preserve geometry, omit GPU parts; no
                     // invented material or visible/full-physics fallback.
                     if(!out.meshes.count(path)){auto mesh=decodeStandardMesh(assets.read(path));mesh.parts.clear();out.meshes.emplace(path,std::move(mesh));geometryOnlyMeshes.insert(path);}
                 }else if(!out.meshes.count(path)||geometryOnlyMeshes.count(path)){
-                    if(assets.contains(material))out.meshes[path]=loadVehicleMesh(assets,path);
+                    if(tree||assets.contains(material))out.meshes[path]=loadVehicleMesh(assets,path);
                     else{
                         auto mesh=decodeStandardMesh(assets.read(path),false,NonfiniteMeshUv::PreserveOriginal);
                         applyStandardMeshMaterialScript(mesh,assets,LevelTexturePaths(assets,assets.levelPrefix()),"");
@@ -585,10 +752,12 @@ VehicleWeaponCatalog VehicleWeaponCatalog::load(Vfs& assets,const VehicleModels&
                     geometryOnlyMeshes.erase(path);
                 }
                 if(out.meshes.count(path))node.mesh=path;
-                node.meshScale=g.scale;}
+                node.meshScale=g.scale;
+                if(g.type=="animatedmesh"&&!g.skin.empty())node.animatedSkin=resolveLevelFile(assets,assets.levelPrefix(),g.skin);
+            }
             int index=int(result.nodes.size());result.nodes.push_back(std::move(node));
             if(source.spawner){
-                require(parent>=0&&source.children.empty(),"Projectile ObjectSpawner requires a leaf child");
+                require(source.children.empty(),"Weapon ObjectSpawner requires a leaf template");
                 auto placement=std::make_shared<VehicleSpawnerPlacement>();
                 placement->name=name;placement->source=source.source;placement->parentNode=size_t(index);
                 placement->definition=*source.spawner;placement->team=source.spawner->team;
@@ -602,10 +771,28 @@ VehicleWeaponCatalog VehicleWeaponCatalog::load(Vfs& assets,const VehicleModels&
                 add(c.name,index,placementTransform(c.position,c.rotation,c.scale),depth+1);
         };add(root,-1,matrix_identity_float4x4,0);return result;};
     auto loadProjectile=[&](const std::string& target,const Definition& source,int magazineType){
-        require(source.type=="projectile","Non-projectile weapon template "+target);auto d=projectile(source,models.componentBinding);
-        require(!d.sticky||(!d.pointPhysics&&d.onTimeEffect&&!d.dieAfterCollision&&!d.collisionEffect&&
-            models.componentBinding&&models.componentBinding(target.c_str(),"","contactattachment")),
-            "Unported sticky projectile");
+        if(source.spawner){
+            // Win32 FireArms resolves a general object template at +0x1b4.
+            // 0x539d40 creates it via the template factory. Only class 0x9495
+            // receives projectile-specific damage/owner fields after creation.
+            // A directly launched static spawner is itself the anchor at node
+            // zero. Its slot lifetime belongs to ObjectSpawnerState.
+            VehicleProjectileDefinition d;
+            d.name=target;d.source=source.source;d.model=model(target,false);
+            auto& root=d.model.nodes.front();
+            root.properties.emplace("hasmobilephysics","0");
+            require(root.scalar("hasmobilephysics")==0&&number(root.properties,"hascollisionphysics",0)==0&&
+                    number(root.properties,"hasresponsephysics",0)==0&&number(root.properties,"haspointphysics",0)==0,
+                    "Launched ObjectSpawner requires a static anchor");
+            d.pointPhysics=false;d.collisionPhysics=false;d.collisionGroups=0;
+            d.invisible=root.mesh.empty();d.lifetime={ParticleDistribution::None,0,0,false};
+            d.gravityModifier=0;d.radius=0;d.force=0;d.damageType=0;
+            out.projectiles.emplace(target,std::move(d));
+            return;
+        }
+        require(source.type=="projectile","Non-projectile weapon template "+target);auto d=projectile(source);
+        require(!d.sticky||(!d.pointPhysics&&d.onTimeEffect),
+            "Sticky projectiles require a full body with a timer");
         d.networkableRegistered=!d.networkableInfo.empty()&&networkableDeclarations.count(d.networkableInfo);
         require(d.networkableInfo.empty()||d.networkableRegistered,"Unresolved projectile NetworkableInfo "+d.networkableInfo);
         const bool scout=magazineType==2&&d.pointPhysics&&!d.collisionPhysics&&d.gravityModifier==0&&d.drag==0&&
@@ -619,20 +806,25 @@ VehicleWeaponCatalog VehicleWeaponCatalog::load(Vfs& assets,const VehicleModels&
                     auto& name=selected.children.at(child).name;
                     ordinal=ordinal>=count?1:ordinal+1;
                     name+=std::to_string(ordinal);
-                    require(objects.count(name)&&objects.at(name).type=="bundle","Missing physical child variant "+name);
+                    const auto variant=objects.find(name);
+                    require(variant!=objects.end(),"Missing physical child variant "+name);
+                    require(variant->second.type=="bundle"||
+                        (variant->second.type=="simpleobject"&&variant->second.children.empty()),
+                        "Unsupported physical child variant "+name);
                 }
+                auto selectedModel=model(target,d.invisible&&d.pointPhysics,false,&selected);
                 if(!option){
                     d.childEffects=effects(selected);d.creationEffects=creationEffects(d.childEffects);
-                    d.aiVisualChildRadius=aiVisualChildRadius(selected);
+                    d.aiVisualChildRadius=aiVisualChildRadius(selected,selectedModel,d.childEffects);
                 }
-                trees->outcomes.push_back({model(target,d.invisible&&d.pointPhysics,false,&selected),ordinal});
+                trees->outcomes.push_back({std::move(selectedModel),ordinal});
             }
             d.model=trees->outcomes.front().model;d.model.variantTrees=std::move(trees);
         }else{
             d.childEffects=effects(source);
             d.model=model(target,d.invisible&&d.pointPhysics,false,nullptr,&d.childEffects);
             d.creationEffects=creationEffects(d.childEffects);
-            d.aiVisualChildRadius=aiVisualChildRadius(source);
+            d.aiVisualChildRadius=aiVisualChildRadius(source,d.model,d.childEffects);
         }
         if(d.networkableRegistered&&!d.childEffects.empty()&&d.aiVisualChildRadius){
             // The lifetime and bounds proof above covers flat effect bundles.
@@ -642,7 +834,8 @@ VehicleWeaponCatalog VehicleWeaponCatalog::load(Vfs& assets,const VehicleModels&
                 const auto& bundle=objects.at(placement.effect);
                 return bundle.type=="effectbundle"&&std::all_of(bundle.children.begin(),bundle.children.end(),[&](const auto& child){
                     const auto& emitter=objects.at(child.name);
-                    return objects.at(canonical(emitter.properties.at("template"))).type=="spriteparticle";
+                    const auto name=text(emitter.properties,"template");
+                    return name.empty()||objects.at(canonical(name)).type=="spriteparticle";
                 });
             });
         }
@@ -670,11 +863,33 @@ VehicleWeaponCatalog VehicleWeaponCatalog::load(Vfs& assets,const VehicleModels&
         if((object.type=="firearms"||object.type=="handfirearms")&&
            (!levelAudit||object.source.rfind("bf1942/levels/",0)==0))needed.insert(id);
 #endif
+    // Kit projection contributes hand roots. Their own FireArms children
+    // are independent triggers, not pickups or extra numbered weapon slots.
+    std::map<std::string,std::vector<VehicleWeaponDefinition::ChildFirearm>> attached;
+    for(const auto& id:needed){
+        auto parent=objects.find(id);
+        if(parent==objects.end()||parent->second.type!="handfirearms")continue;
+        for(const auto& child:parent->second.children){
+            auto it=objects.find(child.name);
+            if(it==objects.end()||it->second.type!="firearms")continue;
+            attached[id].push_back({child.name,placementTransform(child.position,child.rotation)});
+            needed.insert(child.name);
+        }
+    }
     for(const auto& name:needed)try{if(invalid.count(name))throw std::runtime_error(invalid.at(name));auto w=weapon(objects.at(name),cameraShakeSupported,models.componentBinding);w.childEffects=effects(objects.at(name));
+        if(auto it=attached.find(name);it!=attached.end())w.childFirearms=std::move(it->second);
+        const auto& gun=objects.at(name);
+        if(w.magazines==0&&w.weaponLink==-1&&!w.startUnloaded){
+            // Win32 0x4d10d0 stores the count verbatim. With no linked or
+            // initial magazine the constructor creates an empty container.
+            out.consoleWarnings.push_back(origin(gun,"numofmag")+": "+name+": numOfMag 0 creates no active magazine");
+        }
         for(auto& ik:w.skeletonIKDeclarations)if(ik.childIndex>=0){
             const auto& children=objects.at(name).children;
             require(size_t(ik.childIndex)<children.size(),"IK declaration child outside authored template");
-            const auto& placement=children[size_t(ik.childIndex)];const auto& child=objects.at(placement.name);
+            const auto& placement=children[size_t(ik.childIndex)];
+            if(objects.at(name).childVariants.count(size_t(ik.childIndex)))continue;
+            const auto& child=objects.at(placement.name);
             // EffectBundle::handleUpdate0x883f4 changes lifecycle/child
             // enablement, not its inherited child placement. Never project
             // an independently simulated anchor as a rigid attachment.
@@ -682,11 +897,27 @@ VehicleWeaponCatalog VehicleWeaponCatalog::load(Vfs& assets,const VehicleModels&
                 number(child.properties,"sethasmobilephysics",0)==0)
                 ik.rigidChildRelative=placementTransform(placement.position,placement.rotation,placement.scale);
         }
+        if(auto primary=objects.find(w.projectile);primary!=objects.end()){
+            const auto& target=primary->second;
+            // initProjectilePool reads the target's lifetime distribution
+            // for networked shots. A linked gun has no ProjectileTemplate
+            // lifetime field. Report both ends without substituting its ammo.
+            if((target.type=="handfirearms"||target.type=="firearms")&&
+               !text(target.properties,"setnetworkableinfo").empty()){
+                auto reason=origin(gun,"projectiletemplate")+": projectileTemplate "+target.authoredName+
+                    " resolves to networked "+target.type+" at "+target.source+":"+std::to_string(target.sourceLine)+
+                    " without a projectile lifetime";
+                if(w.visibleDummy==w.projectile)reason+=". Also referenced by visibleDummyProjectileTemplate at "+
+                    origin(gun,"visibledummyprojectiletemplate");
+                throw std::runtime_error(reason);
+            }
+        }
         if(!w.visibleDummy.empty()&&!objects.count(w.visibleDummy)){
             // The vehicle graph also resolves this optional child by template.
             // A failed lookup creates no dummy; the actual firing template is
             // resolved independently below.
-            out.consoleWarnings.push_back(name+": missing visible dummy template "+w.visibleDummy);
+            out.consoleWarnings.push_back(origin(gun,"visibledummyprojectiletemplate")+": "+name+
+                ": missing visible dummy template "+w.visibleDummy);
             w.visibleDummy.clear();
         }
         if(!w.visibleDummy.empty()){
@@ -694,9 +925,10 @@ VehicleWeaponCatalog VehicleWeaponCatalog::load(Vfs& assets,const VehicleModels&
             // Mounted static collision dummies are retained by the vehicle graph.
             // Do not silently substitute a simulated Projectile/Engine graph.
             const float collision=number(dummy.properties,"hascollisionphysics",0);
-            require((dummy.type=="simpleobject"||dummy.type=="bundle")&&dummy.children.empty()&&(collision==0||(!w.handheld&&collision==1))&&
+            require((dummy.type=="simpleobject"||dummy.type=="bundle")&&dummy.children.empty()&&(collision==0||collision==1)&&
                 number(dummy.properties,"hasmobilephysics",0)==0&&
-                number(dummy.properties,"hasresponsephysics",0)==0&&number(dummy.properties,"haspointphysics",0)==0,
+                (number(dummy.properties,"hasresponsephysics",0)==0||(collision==1&&dummy.type=="simpleobject"))&&
+                number(dummy.properties,"haspointphysics",0)==0,
                 "Unsupported visible projectile dummy lifecycle");
             w.visibleDummyModel=model(w.visibleDummy,false,collision==0);
         }
@@ -704,7 +936,9 @@ VehicleWeaponCatalog VehicleWeaponCatalog::load(Vfs& assets,const VehicleModels&
         // 0xe4e48..0xe4e98 each null manager result skips that reference.
         for(auto* target:{&w.projectile,&w.projectile2,&w.tracer}){
             if(target->empty()||objects.count(*target))continue;
-            out.consoleWarnings.push_back(objects.at(name).source+": "+name+": unresolved projectile "+*target);
+            const auto* property=target==&w.projectile?"projectiletemplate":
+                target==&w.projectile2?"projectile2template":"settracertemplate";
+            out.consoleWarnings.push_back(origin(gun,property)+": "+name+": unresolved "+property+" "+*target);
             target->clear();
         }
         for(const auto& target:{w.projectile,w.tracer,w.projectile2})if(!target.empty()&&!out.projectiles.count(target)){const auto& source=objects.at(target);
@@ -724,6 +958,28 @@ VehicleWeaponCatalog VehicleWeaponCatalog::load(Vfs& assets,const VehicleModels&
         // An AI healing preference is separate from this identity. A resource
         // without an associated action keeps its magazine and does not heal.
         w.healingAction=w.handheld&&w.magazineType==1&&name=="medpack";
+        // A kit can move an existing repair tool to another slot by copying
+        // its HandFireArms declaration. Match its actual rig and tool model
+        // against the active pack. A shared icon or AI preference is ambiguous.
+        if(w.handheld&&w.magazineType==1&&!w.healingAction&&!w.repairAction){
+            const auto& item=objects.at(name);
+            const auto base=objects.find("repairpack");
+            if(base!=objects.end()&&base->second.type=="handfirearms"&&
+               !item.properties.count("projectiletemplate")&&!item.properties.count("projectile2template")){
+                const auto& tool=base->second;
+                const auto rig=text(item.properties,"createskeleton");
+                if(!rig.empty()&&rig==text(tool.properties,"createskeleton")){
+                    for(const auto& child:item.children){
+                        if(child.name.empty()||!objects.count(child.name)||objects.at(child.name).type!="lodobject")continue;
+                        if(std::any_of(tool.children.begin(),tool.children.end(),
+                            [&](const auto& part){return part.name==child.name;})){
+                            w.repairAction=true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         if(w.handheld&&w.magazineType==1&&!w.healingAction&&!w.repairAction)
             out.consoleWarnings.push_back(w.source+": "+name+": resource has no named soldier action");
         out.weapons.emplace(name,std::move(w));
@@ -802,7 +1058,7 @@ uint32_t originalFirearmTracerInterval(const VehicleWeaponDefinition& d,Particle
 uint32_t VehicleWeaponState::nextTracerInterval(){return originalFirearmTracerInterval(definition_,sharedRandom_?*sharedRandom_:random_);}
 VehicleWeaponState::VehicleWeaponState(VehicleWeaponDefinition d,uint32_t seed,ParticleRandom* sharedRandom,std::optional<uint32_t> constructedTracerCountdown):definition_(std::move(d)),random_(seed),sharedRandom_(sharedRandom){
     require(definition_.roundsPerSecond>0,"Invalid vehicle firing interval");
-    require(definition_.magazines>0||definition_.magazines==-1,"Invalid vehicle magazine count");
+    require(validMagazineCount(definition_),"Invalid vehicle magazine count");
     require(definition_.magazineSize>0||definition_.magazineSize==-1||definition_.emptyItem,"Invalid vehicle magazine size");
     // Constructor 0xe4cb0..0xe4d8c creates one active magazine for an
     // unlimited count; finite startUnloaded prepends an extra empty magazine.
@@ -986,6 +1242,14 @@ void VehicleWeaponState::update(float dt,float fps,const std::function<void()>& 
             }
         }
     }
+    // FireArms::update 0xe6e18 (Win32 0x53e649) calls Fire with a
+    // null player after the normal delay/hide clocks. Input messages still
+    // update latches, but must not generate a second shot in the same tick.
+    if(definition_.autoFire&&reloadRemaining_<=0&&overheatRemaining_<=0&&fireRemaining_<=0&&
+       !delayedFire_&&ammo()!=0){
+        require(callbacks&&callbacks->fire,"Automatic fire needs the current world launch context");
+        callbacks->fire(false);
+    }
     // FireArms ordinary local recoil 0xe6f0c..0xe7190. The render frame does
     // not own this timer, and duration is the retail 3.14f, not mathematical pi.
     recoilSine_=0;
@@ -1011,7 +1275,7 @@ std::vector<VehicleWeaponShot> VehicleWeaponState::triggerMessage(bool alternate
     localHumanMessage_=context&&context->localHumanPlayer;
     if(!recordFireMessage(alternate)||alternate!=(definition_.input=="c_pialtfire")||overheatRemaining_>0||reloadRemaining_>0)return out;
     if(definition_.velocityDependentOnHeat){heat_=1;receivedFire_=true;}
-    if(fireRemaining_>0)return out;
+    if(fireRemaining_>0||definition_.autoFire)return out;
     return fire(world,rootSpeed,gravity,fps,context);
 }
 std::vector<VehicleWeaponShot> VehicleWeaponState::fireFromUpdate(const M4& world,V3 speed,float gravity,float fps,const VehicleWeaponFireContext* context){
@@ -1143,9 +1407,10 @@ float originalProjectileDamage(const VehicleProjectileDefinition& d,const Damage
 }
 VehicleProjectileCollisionAction originalProjectileCollision(const VehicleProjectileDefinition& d,bool active,bool objectHit,bool soldierHit,bool soldierImmune,int material){
     if(!active)return {false,false,true};if(!objectHit&&material==1&&!d.detonateOnWater)return {};if(soldierHit&&soldierImmune)return {};
-    if(d.sticky){
-        require(d.model.componentBinding&&d.model.componentBinding(d.name.c_str(),"","contactattachment"),
-                "Sticky projectile collision is not recovered");
+    // Win32 0x542c00 attaches to the first object hit before testing
+    // dieAtObjectHit. A terrain impact retains dieAfterColl/hasCollisionEffect.
+    if(d.sticky&&objectHit){
+        require(!d.pointPhysics&&d.onTimeEffect,"Invalid sticky projectile contact lifecycle");
         return {true,false,false};
     }
     bool reset=(objectHit&&d.dieAtObjectHit)||d.dieAfterCollision||d.collisionEffect;

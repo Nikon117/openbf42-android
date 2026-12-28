@@ -29,18 +29,20 @@ SoldierKitVisualModel::SoldierKitVisualModel(Vfs& assets,const SoldierKitDefinit
                 location+"Unsupported KitPart skeleton binding (class="+object.type+
                 ", copyLinksCount="+std::to_string(object.copyLinksCount)+")");
             require(!object.bone.empty(),location+"KitPart lacks an authored bone");
-            auto addMesh=[&](const std::string& geometryName,M4 attachment){
+            auto addMesh=[&](const std::string& geometryName,M4 attachment,size_t child=SIZE_MAX){
                 if(geometryName.empty())return;
                 const auto geometryFound=geometry->resolve(assets,geometryName);
                 require(bool(geometryFound),location+"KitPart geometry declaration not in mounted object declarations: "+geometryName);
-                const auto& g=*geometryFound;require(g.type=="standardmesh"&&!g.file.empty(),location+"Unrecovered KitPart geometry class: "+g.type);
-                SoldierKitVisualPart part;part.name=name;part.attachment=attachment;part.wornSlot=slot;part.visible=!worn.variants;part.source=object.source;part.bone=object.bone;part.scale=g.scale;
-                part.mesh=resolveGeometryFile(assets,assets.levelPrefix(),g.file);
+                const auto& g=*geometryFound;require((g.type=="standardmesh"||g.type=="treemesh")&&!g.file.empty(),location+"Unrecovered KitPart geometry class: "+g.type);
+                SoldierKitVisualPart part;part.name=name;part.attachment=attachment;part.wornSlot=slot;part.childIndex=child;part.visible=!worn.variants;part.source=object.source;part.bone=object.bone;part.scale=g.scale;
+                part.mesh=resolveGeometryFile(assets,assets.levelPrefix(),g.file,g.type=="treemesh");
                 part.geometry=loadVehicleMesh(assets,part.mesh);parts.push_back(std::move(part));
             };
             addMesh(object.geometry,matrix_identity_float4x4);
-            for(const auto& child:object.children){
-                if(child.type=="simpleobject")addMesh(child.geometry,child.relative);
+            for(size_t i=0;i<object.children.size();++i){
+                const auto& child=object.children[i];
+                if(child.type=="spawnpoint")continue;
+                if(child.type=="simpleobject"||child.type=="bundle")addMesh(child.geometry,child.relative,i);
                 else require(object.type=="activekitpart"&&child.type=="effectbundle",
                     location+"Unsupported worn KitPart child "+child.name+" ("+child.type+")");
             }
@@ -50,7 +52,8 @@ SoldierKitVisualModel::SoldierKitVisualModel(Vfs& assets,const SoldierKitDefinit
 void SoldierKitVisualModel::update(const SkeletalPose& parent,const SoldierInventory* owner) {
     demand(parent.world.size()==parent.bones.size(),"Kit binding requires transformed soldier skeleton");
     for(auto& part:parts) {
-        if(owner)part.visible=owner->wornPartNames().at(part.wornSlot)==part.name;
+        if(owner)part.visible=owner->wornPartNames().at(part.wornSlot)==part.name&&
+            (part.childIndex==SIZE_MAX||owner->wearingChild(part.wornSlot,part.childIndex));
         if(!part.visible)continue;
         const int bone=parent.find(part.bone);demand(bone>=0,"Missing original KitPart bone");
         part.relative=originalMatrixMultiply(part.attachment,soldierRigidPartRoot(parent.world[size_t(bone)]));

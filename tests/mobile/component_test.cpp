@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Android diagnostic executable, never linked into the client.
 #include "front.hpp"
+#include "player_score.hpp"
 #include "vehicle_audit.hpp"
 #include "conquest.hpp"
 #include "soldier_lifecycle.hpp"
 #include "vehicle_projectile_world.hpp"
 #include "soldier_kit_geometry.hpp"
 #include "ai_object_declarations.hpp"
+#include "ai/decision/ai_bot_decisions.hpp"
+#include "ai_soldier_armament_runtime.hpp"
 #include "ai_pathfinding_setup.hpp"
 #include "ai_path_geometry.hpp"
 #include <iostream>
@@ -285,9 +288,101 @@ static void checkAnimations(Vfs& files){
     std::cout<<"ANIMATION_OK tests="<<cases<<" scripts="<<script.scripts.size()<<" states="<<script.definitions.states.size()
              <<" unique_baf="<<assets.size()<<" first="<<first<<" third="<<third<<" links="<<links<<" shake="<<shake<<std::endl;
 }
+// Exercises the same console and active mod that drive a level. No
+// particular mod names or game data are required by the synthetic calls.
+static void checkScriptContext(const std::filesystem::path& root,const std::string& id){
+    const auto active=GameModCatalog::discover(root).activate(id);
+    const auto& mod=active.mod();
+    Vfs files;active.mountShared(files);
+    auto& context=files.levelScriptMode;
+    context={LevelScriptMode::Role::Single,2};
+    context.serverName="Named room";
+    const std::vector<std::pair<std::string,std::string>> properties={
+        {"customgamename",mod.displayName},{"customgameversion",mod.version},
+        {"customgameurl",mod.url},{"customgameinfo",mod.description},
+        {"gamemode","GMSingle"},{"gameplaymode","GPM_CQ"}};
+    for(const auto& [name,value]:properties)for(const auto* prefix:{"game.","game.set","game.get"})
+        demand(context.readProperty(prefix+name)==value,"Incorrect console property or session mode");
+    Vfs view;view.levelScriptMode=context;
+    context={LevelScriptMode::Role::ClientServer,4};
+    demand(view.levelScriptMode.readProperty("game.gamemode")=="GMSingle"&&
+           context.readProperty("game.gameplaymode")=="GPM_COOP"&&
+           context.readProperty("game.customgameinfo")==mod.description,"Leaked or stale script context");
+    std::vector<std::vector<std::string>> records;
+    AiStartupConsole console([](const std::string& path)->std::optional<std::string>{
+        if(path=="parent.con")return R"(var v_keep = KEEP
+server.ServerScoreLimit -> v_keep
+controlMap.Nested.Axis -> v_keep
+game.setEnvironmentMapping -> v_keep
+game.CustomGameInfo -> v_info
+game.ServerName -> v_host
+record v_keep v_info v_host
+run child a b c d e f g h
+include child 1 2 3 4 5 6 7 8
+run child 1 2 3 4 5 6 7 8 9
+include child 1 2 3 4 5 6 7 8 9
+)";
+        if(path=="child.con"||path=="child.inc")return "record v_noarg v_arg1 v_arg5 v_arg8";
+        return {};
+    },[&](const auto& command){
+        demand(command.name=="record","Unexpected console command");records.push_back(command.args);
+        return AiStartupCommandResult{AiStartupCommandStatus::Applied,{}};
+    });
+    console.readProperty=[&](const auto& key){return context.readProperty(key);};
+    demand(console.run({"parent"})&&records==std::vector<std::vector<std::string>>{
+        {"KEEP",mod.description,"Named room"},{"8","a","e","h"},{"8","1","5","8"}},"Bad redirects or argument limit");
+    demand(console.diagnostics.size()==5,"Expected five rejected commands");
+    for(const auto& d:console.diagnostics)demand(d.originalError&&d.source.line,"Lost original console error");
+    console.executeLine({"probe",1},"game.unknownField -> v_test");
+    demand(console.diagnostics.size()==6&&!console.diagnostics.back().originalError,"Unbound getter was masked");
+    unsigned constructions=0;
+    AiBehaviorRegistry behaviors([](const std::string& name){return name=="Infantery"?1:2;},
+        [&](int,const AiBehaviorDeclaration&){++constructions;});
+    AiStartupConsole declarations([](const std::string&)->std::optional<std::string>{
+        return R"(aiSettings.setNBehaviours 2
+aiSettings.setBehaviour 0 TakeCover
+aiSettings.setBehaviour 1 Fire
+aiSettings.createBehaviourModifiers Weights
+aiSettings.createUCConstant Curve 1
+aiSettings.setVehicleBehaviour Infantery TakeCover BBTakeCoverInfantry BBPTakeCoverInfantry 6 0 Curve Weights
+aiSettings.setVehicleBehaviour Infantery TakeCover BBTakeCoverInfantery BBPTakeCoverInfantery 1 0 Curve Weights
+aiSettings.setVehicleBehaviour Passenger TakeCover Unknown BBPTakeCover 1 0 Curve Weights
+aiSettings.setVehicleBehaviour Passenger Fire BBFireUnarmed UnRelated 2 0 Curve Weights
+)";
+    },[&](const auto& cmd){return behaviors.dispatch(cmd);});
+    demand(declarations.run({"behaviours"})&&declarations.diagnostics.size()==2&&
+           declarations.diagnostics[0].originalError&&declarations.diagnostics[1].originalError&&
+           constructions==2&&behaviors.vehicle(1).at(0).priority==6&&
+           !behaviors.vehicle(2).count(0)&&behaviors.vehicle(2).at(1).planGenerator=="UnRelated",
+           "Failed AI factory replaced an active behaviour or blocked a later valid row");
+    PlayerScoreWeights nested;
+    nested.applyScript(R"(if bad == good
+ if 1 == 1 rem skipped
+ ScoreManager.kill 4
+ else rem skipped
+ ScoreManager.kill 5
+ endif
+elseif yes == yes
+ ScoreManager.kill 7
+else
+ ScoreManager.kill 9
+endif
+)","nested.con");
+    demand(nested.kill==7,"Skipped nested branch leaked");
+    std::cout<<"SCRIPT_CONTEXT mod="<<mod.id<<" root="<<mod.modPaths.at(0)<<" version="<<mod.version
+             <<" info="<<mod.description.substr(0,40);
+    for(unsigned mode:{2u,4u}){
+        context.gameplay=mode;
+        const auto weights=PlayerScoreWeights::load(files,mode);
+        std::cout<<" mode="<<mode<<" kill="<<weights.kill<<" death="<<weights.death
+                 <<" TK="<<weights.teamKill<<" capture="<<weights.flagCapture;
+    }
+    std::cout<<std::endl;
+}
 int main(int argc,char** argv){
     if(argc<4)return 2;
     try{
+        if(std::string(argv[2])=="--console"){checkScriptContext(argv[1],argv[3]);return 0;}
         if(std::string(argv[2])=="--projection"){checkModelProjection(argv[1]);return 0;}
         Front f(argv[1],argv[2]);
         if(auto page=std::getenv("OB42_PARK_PAGE"))f.mod.trainingPage=unsigned(std::stoul(page));
@@ -322,6 +417,8 @@ int main(int argc,char** argv){
             demand(files.contains(files.levelPrefix()+"/"+canonical(entry)),("Missing selected mode: "+entry).c_str());
         files.levelScriptMode={solo?LevelScriptMode::Role::Single:LevelScriptMode::Role::ClientServer,
                                entry=="Coop.con"?4u:layout=="ObjectiveMode"?5u:2u};
+        files.levelScriptMode.serverName=solo?f.single.serverName:f.host.match(1).serverName;
+        if(auto name=std::getenv("OB42_SERVER_NAME"))files.levelScriptMode.serverName=name;
         if(std::getenv("OB42_ANIMATION_CHECK")){checkAnimations(files);return 0;}
         auto view=patch.vehicleView(f.mod,files,*map);
         auto& data=view?*view:files;
@@ -363,7 +460,13 @@ int main(int argc,char** argv){
             }
             return 0;
         }
-        auto models=VehicleModels::load(data,files.levelPrefix(),"SinglePlayer",ConquestCatalog{},false,patch.vehicleBindings());
+        // Activation probes need the same guided targets and child spawner
+        // definitions that are built by a hosted round.
+        const bool hosted=std::getenv("OB42_AI_PROJECTILES")!=nullptr;
+        ConquestCatalog round;
+        if(hosted&&layout!="ObjectiveMode")round=ConquestCatalog::loadScript(files,files.levelPrefix(),entry,true);
+        auto models=VehicleModels::load(data,files.levelPrefix(),hosted?layout:"SinglePlayer",round,hosted,patch.vehicleBindings());
+        if(hosted)patch.resolveSources(models);
         if(std::getenv("OB42_GRAPH_RANGE"))return 0;
         if(auto mobile=std::getenv("OB42_MOBILE_GRID")){
             checkMobileMap(files,models,Terrain::load(files,map->stem().string()),std::stoul(mobile));return 0;
@@ -409,18 +512,31 @@ int main(int argc,char** argv){
                 std::cout<<"RESOURCE "<<id<<" medical="<<w.healingAction<<" repair="<<w.repairAction<<"\n";
             }
             if(checkAi&&!w.projectile.empty()&&!w.guidedControlTarget){
+                unsigned sideEffects=0;
                 VehicleProjectileWorld trial(catalog,terrain,contacts.materials,&random);
-                trial.event=[](const auto&){};
+                trial.event=[&](const auto&){++sideEffects;};
+                trial.soundEvent=[&](const auto&){++sideEffects;};
                 trial.detonation=[](uint64_t,const auto&,auto&){};
-                trial.childSpawnersCreated=[](uint64_t,const auto&,auto&){};
+                trial.childSpawnersCreated=[&](uint64_t,const auto&,auto&){++sideEffects;};
                 trial.childSpawnersRemoved=[](uint64_t){};
                 auto init=trial.initializeAiWeaponProjectile(w,0,0);
+                const auto& p=catalog.projectiles.at(canonical(w.projectile));
                 demand(init&&std::isfinite(init->boundingRadius)&&init->boundingRadius>=0&&
-                       std::isfinite(init->mass)&&init->mass>0,"Invalid AI projectile sample");
+                       std::isfinite(init->mass)&&(init->mass>0||(init->mass==0&&p.mass==0&&
+                       p.drag==0&&init->drag==0)),"Invalid AI projectile sample");
+                // Exercise the real IWeapon path, including instantaneous point
+                // rounds that deliberately have no mass or drag.
+                AiWeaponTemplate ai;AiUnitWeapon unit;VehicleWeaponState firearm(w);
+                ai.activationInput=unit.activationInput;ai.fireInput=unit.fireInput;
+                originalAiInitializeFireArm(ai,firearm,unit,[&](const auto&){return init;});
+                demand(ai.initialized&&std::isfinite(ai.drag)&&(init->drag!=0||ai.drag==0)&&
+                       ai.gravityModifier==p.gravityModifier&&ai.material==p.material,"Invalid AI ballistics");
+                if(!init->mass)std::cout<<"DRAGLESS_MARKER "<<id<<"\n";
                 trial.updateNormal(1.f/30,1./30,1./30);
                 demand(!trial.activeCount(),"AI sample leaked an active projectile");
+                demand(!sideEffects,"AI sample emitted a live effect, sound or object");
+                trial.event={};trial.soundEvent={};trial.childSpawnersCreated=[](uint64_t,const auto&,auto&){};
                 ++samples;
-                const auto& p=catalog.projectiles.at(canonical(w.projectile));
                 if(p.networkableRegistered&&p.pointPhysics&&!p.creationEffects.empty())
                     checkPointPool(trial,w,p,terrain);
             }
@@ -439,7 +555,8 @@ int main(int argc,char** argv){
             std::vector<VehicleWeaponShot> shots;
             VehicleWeaponUpdateCallbacks callbacks;
             callbacks.fire=[&](bool){shots=state.fireFromUpdate(matrix_identity_float4x4,{0,0,0},9.81f,30,&context);};
-            for(unsigned i=0;i<900&&shots.empty();++i){
+            const unsigned ticks=w.autoFire?unsigned(std::clamp(std::ceil(w.fireDelay*30.f)+3.f,900.f,36000.f)):900;
+            for(unsigned i=0;i<ticks&&shots.empty();++i){
                 context.inputIndex=i;
                 state.update(1.f/30,30,{},&callbacks);
                 if(!shots.empty()||state.fireSerial())break;
@@ -448,7 +565,10 @@ int main(int argc,char** argv){
                 if(!state.ammo()&&state.magazineCount()>1)state.reload();
                 state.updateInputDeviation();
                 shots=state.trigger(true,matrix_identity_float4x4,{0,0,0},9.81f,30,&context);
+                demand(!w.autoFire||shots.empty(),"Automatic weapon fired from input");
             }
+            if(w.autoFire&&state.totalAmmo()!=0&&!w.projectile.empty()&&w.fireDelay*30.f<ticks-2)
+                demand(!shots.empty()&&state.fireSerial()==1,"Automatic weapon failed to fire on update");
             for(auto& shot:shots){
                 demand(simd::all(simd::isfinite(shot.velocity)),"Invalid simulation velocity");
                 for(auto& c:shot.world.columns)demand(simd::all(simd::isfinite(c.xyz)),"Invalid simulation transform");
@@ -457,26 +577,88 @@ int main(int argc,char** argv){
                 <<" serial="<<state.fireSerial()<<" ammo="<<state.ammo()<<" primary="<<w.projectile<<" tracer="<<w.tracer<<" type="<<w.magazineType<<" audio="<<w.soundScripts.size()<<"\n";
         }catch(const std::exception& e){++errors;std::cout<<"ACTION_ERROR "<<id<<" "<<e.what()<<"\n";}
         for(auto& [id,p]:catalog.projectiles)try{
-            VehicleProjectileWorld trial(catalog,terrain,contacts.materials,&random);
-            trial.detonation=[](uint64_t,const auto&,auto&){};
-            trial.childSpawnersCreated=[](uint64_t,const auto& m,auto&){
-                for(auto& child:m.spawnChildren)demand(child&&!child->definition.templates.empty(),"Empty spawner");
-            };
-            trial.childSpawnersRemoved=[](uint64_t){};
+            // Callback captures must outlive the world's teardown on failure.
             VehicleWeaponShot shot;shot.projectile=id;
             shot.world.columns[3]={128,256,128,1};
+            size_t slots=0,starts=0,stops=0,sounds=0,wrongPose=0,registered=0,removed=0;
+            VehicleProjectileWorld trial(catalog,terrain,contacts.materials,&random);
+            trial.detonation=[](uint64_t,const auto&,auto&){};
+            trial.childSpawnersCreated=[&](uint64_t,const auto& m,auto&){
+                ++registered;
+                for(const auto& child:m.spawnChildren){
+                    demand(child&&child->parentNode<m.nodes.size()&&
+                           m.nodes[child->parentNode].type=="objectspawner"&&
+                           m.nodes[child->parentNode].name==child->name,"Unbound projectile spawner");
+                    const auto& def=child->definition;
+                    std::cout<<"PROJECTILE_SPAWNER "<<child->name<<" targets="<<def.templates.size()<<"\n";
+                    // A server-name branch may intentionally leave both teams
+                    // unbound. It must create nothing, even with a ready slot.
+                    for(int team:{1,2}){
+                        ObjectSpawnerState state(def,1,16);state.setTeam(team,3);state.useTriggered=true;
+                        ObjectSpawnerState::Calls calls;calls.players=1;calls.maxPlayers=16;
+                        calls.lookup=[](uint64_t){return std::optional<ObjectSpawnerObject>{};};
+                        unsigned creates=0;
+                        calls.create=[&](const std::string& target,int side){
+                            demand(side==team&&!target.empty()&&def.templates.at(side)==target,"Wrong spawner target");
+                            ++creates;return std::optional<uint64_t>{1};
+                        };
+                        const bool ready=state.active&&state.remaining!=0&&!state.slots.empty();
+                        state.frame(1.f/30,calls);
+                        demand(creates==unsigned(ready&&def.templates.count(team)),"Invalid conditional spawner selection");
+                    }
+                }
+            };
+            trial.childSpawnersRemoved=[&](uint64_t){++removed;};
+            trial.event=[&](const auto& event){
+                if(event.kind==VehicleWeaponEvent::Kind::ProjectileStart){
+                    ++starts;
+                    if(!(event.owner&(uint64_t(1)<<61))&&
+                       simd_length(event.world.columns[3].xyz-shot.world.columns[3].xyz)>.001f)++wrongPose;
+                }else if(event.kind==VehicleWeaponEvent::Kind::ProjectileStop)++stops;
+            };
+            trial.soundEvent=[&](const auto& sound){
+                if(sound.stop)return;
+                ++sounds;
+                if(simd_length(sound.position-shot.world.columns[3].xyz)>.001f)++wrongPose;
+            };
             if(p.networkableRegistered){
                 VehicleWeaponDefinition def;def.name="test";def.projectile=id;def.magazineSize=1;def.magazines=1;
                 if(p.damageType==3)def.magazineType=2;
-                trial.prepareWeaponPool(1,def);
+                slots=trial.prepareWeaponPool(1,def);
+                demand(!starts&&!sounds,"Inactive projectile pool produced effects");
                 if(def.magazineType==2){std::cout<<"SCOUT_POOL "<<id<<"\n";continue;}
+            }
+            if(p.sticky){
+                const auto attached=originalProjectileCollision(p,true,true,false,false,0);
+                const auto ground=originalProjectileCollision(p,true,false,false,false,0);
+                demand(attached.notify&&!attached.reset&&!attached.continueResponse&&ground.notify&&
+                       ground.reset==(p.dieAfterCollision||p.collisionEffect),"Incorrect sticky contact selection");
             }
             trial.spawn(p,shot,nullptr,0,0,1);
             trial.integrate();trial.finishFrame();
             demand(trial.activeCount()==1,"Expected one live instance");
             for(auto& v:trial.visuals(true))for(auto& c:v.world.columns)
                 demand(simd::all(simd::isfinite(c.xyz)),"Nonfinite presentation");
+            if(p.model.nodes.front().type=="objectspawner"){
+                // Slot TTL and spawner lifetime are independent. A normal
+                // object must not be removed by the projectile message clock.
+                trial.updateNormal(1.f/30,1./30,1./30);trial.finishFrame();
+                demand(registered==1&&!removed&&trial.activeCount()==1&&trial.visuals(true).empty(),
+                       "Direct spawner was classified as a projectile");
+                trial.clear();
+                demand(removed==1&&!starts&&!stops&&!sounds&&!trial.activeCount(),"Unbalanced direct spawner");
+                std::cout<<"SPAWNER_ROOT "<<id<<"\n";exercised.insert(id);continue;
+            }
+            // Cycle through the same pool slot with a different muzzle each time.
+            for(size_t i=0;i<slots;++i){
+                shot.world.columns[3].x+=2.f;
+                trial.spawn(p,shot,nullptr,0,0,1);
+            }
             trial.clear();demand(!trial.activeCount(),"Leaked active instance");
+            demand(registered==removed,"Unbalanced projectile spawner registration");
+            demand(!wrongPose,"Previous projectile position reused for launch");
+            demand(starts==(slots+1)*(1+p.creationEffects.size())&&starts==stops,"Unbalanced projectile effects");
+            demand(sounds==(slots+1)*p.model.nodes.front().soundScripts.size(),"Missing projectile launch sound");
             exercised.insert(id);
         }catch(const std::exception& e){++errors;std::cout<<"WORLD_ERROR "<<id<<" "<<e.what()<<"\n";}
         std::cout<<"EXERCISED "<<exercised.size()<<" links="<<linked<<std::endl;

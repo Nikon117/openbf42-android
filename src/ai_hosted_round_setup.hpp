@@ -160,6 +160,7 @@ AiHostedLifetime openAiHostedRound(Setup& setup,Vfs& assets,const std::filesyste
             return result;
         });
     console.relativePaths=true;console.constant=originalAiStartupConstant;
+    console.readProperty=[&](const std::string& key){return assets.levelScriptMode.readProperty(key);};
     // These are unchanged authored inputs, not a substitute for full Game/Setup startup.
     demand(console.run({"bf1942/game/aidefault.con"})&&console.run({"bf1942/game/aibehaviours.con"})&&
         console.run({"objects/items/basekit/ai/objects.con"})&&
@@ -167,9 +168,21 @@ AiHostedLifetime openAiHostedRound(Setup& setup,Vfs& assets,const std::filesyste
     // The original level command creates Main on this same owner graph. The
     // later navigation commands populate its own pathfinding storage. Other
     // module/SAI/Game commands retain explicit unsupported diagnostics.
+    // The selected host script can edit the active AI/weapon templates.
+    // Keep its evaluated commands in order until the object registry exists.
+    // Init.con is already projected by loadAiObjectDeclarations.
+    std::vector<AiStartupCommand> roundTemplates;
+    bool loadingMode=false;
     AiStartupConsole levelSettings([&](const std::string& path)->std::optional<std::string>{
         return assets.contains(path)?std::optional<std::string>(assets.text(path)):std::nullopt;},
         [&](const AiStartupCommand& command)->AiStartupCommandResult{
+            if(loadingMode){
+                const auto key=canonical(command.name);
+                if(key.rfind("aitemplate.",0)==0||key.rfind("aitemplateplugin.",0)==0||key.rfind("weapontemplate.",0)==0){
+                    roundTemplates.push_back(command);
+                    return {AiStartupCommandStatus::Applied,{}};
+                }
+            }
             if constexpr(!Setup::audited){
                 if(canonical(command.name)=="ai.loadmaps"&&aiWorld.main.main&&setup.scenery)
                     aiWorld.main.main->owner->pathfinding().setup().mapSource(terrain,*setup.scenery);
@@ -180,8 +193,13 @@ AiHostedLifetime openAiHostedRound(Setup& setup,Vfs& assets,const std::filesyste
         });
     levelSettings.relativePaths=true;levelSettings.constant=originalAiStartupConstant;
     const auto levelScript=match?match->levelScript():std::string("Coop.con");
-    demand(levelSettings.run({"bf1942/game/init.con"})&&levelSettings.run({prefix+"init.con"})&&
-        levelSettings.run({prefix+levelScript,{"host"}}),"Could not run selected hosted level declarations");
+    levelSettings.readProperty=console.readProperty;
+    demand(levelSettings.run({"bf1942/game/init.con"})&&levelSettings.run({prefix+"init.con"}),"Could not run hosted level initialization");
+    loadingMode=true;
+    demand(levelSettings.run({prefix+levelScript,{"host"}}),"Could not run selected hosted level declarations");
+    for(const auto& invocation:conquest.catalog().supplementalScripts)
+        demand(levelSettings.run(invocation),"Could not run selected hosted level supplement");
+    loadingMode=false;
     if(!aiWorld.main.main||!aiWorld.main.main->owner->pathfinding().setup().loaded()){
         std::string message="Hosted navigation did not load";
         for(const auto& diagnostic:levelSettings.diagnostics)
@@ -207,6 +225,7 @@ AiHostedLifetime openAiHostedRound(Setup& setup,Vfs& assets,const std::filesyste
     AiStartupConsole cameraDeclarations([&](const std::string& path)->std::optional<std::string>{
         return assets.contains(path)?std::optional<std::string>(assets.text(path)):std::nullopt;},
         [&](const AiStartupCommand& command){return cameraTemplates.dispatch(command);});cameraDeclarations.relativePaths=true;
+    cameraDeclarations.readProperty=console.readProperty;
     demand(cameraDeclarations.run({"objects/move_files/freecamera/object.con"}),"Could not load FreeCamera declarations");
     if constexpr (Setup::audited) setup.checkCameraDeclarations(cameraDeclarations);
     NetworkableInfoManager cameraInfo;
@@ -250,6 +269,7 @@ AiHostedLifetime openAiHostedRound(Setup& setup,Vfs& assets,const std::filesyste
             demand(!input.fail(),"Unadmitted renderer numeric argument");renderRuntime.setCurrentFieldOfView(value);
             return {AiStartupCommandStatus::Applied,{}};
         });
+    videoSettings.readProperty=console.readProperty;
     demand(videoSettings.run({"Settings/VideoDefault.con"}),"Could not load installed video defaults");
     if constexpr (Setup::audited) setup.checkPlayerView(currentView, renderShared);
     PlayerRenderViewSources viewSources{[&]{return videoDimensions;},[&]{return viewSettings.viewDistance();},
@@ -398,7 +418,7 @@ AiHostedLifetime openAiHostedRound(Setup& setup,Vfs& assets,const std::filesyste
         [&]{return &aiWorld.environment.active->grids();},cameraWorld.portals.mobileServices(),{}};
     AiServerSoldiers actorWorld(assets,terrain,spawns,players,cameraWorld.identities,kits,
         aiWorld.informationWorld,main.pathfinding().setup(),random,randomWord,lifeSources,
-        vehicles.vehicles.empty()&&vehicles.spawnTemplates.empty()?nullptr:&vehicles);
+        vehicles.vehicles.empty()&&vehicles.spawnTemplates.empty()?nullptr:&vehicles,roundTemplates);
     main.pathfinding().setup().supplyMobileMaps(vehicles,actorWorld.soldiers.primary().declarations());
     serverActors=&actorWorld;
     JeepLiveWorld* localProjectiles=nullptr;
@@ -537,8 +557,12 @@ AiHostedLifetime openAiHostedRound(Setup& setup,Vfs& assets,const std::filesyste
     if constexpr (!Setup::audited){
         for(const auto& [team,name]:spawns.soldierTemplates){
             const auto& visual=localTemplates.emplace(team,SoldierVisualDefinition::load(assets,name)).first->second;
+            visual.rig->geometryDeclarations=actorWorld.geometryDeclarations();
 #ifdef __ANDROID__
-            if(setup.requestedBots>=128){
+            // Modded soldiers may have many random accessories even in a
+            // small match. Prepare their resources without spawning actors
+            // or consuming the live variant sequence.
+            if(setup.requestedBots){
                 try{actorWorld.actors.prepareTemplate(name,visual);}
                 catch(const std::exception& e){std::cerr<<"Optional actor preload: "<<e.what()<<"\n";}
             }

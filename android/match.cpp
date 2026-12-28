@@ -2,6 +2,7 @@
 #include "match.hpp"
 #include "visibility.hpp"
 #include "track_visual.hpp"
+#include "soldier_kit_model.hpp"
 #include "map_kit_names.hpp"
 #include "assist.hpp"
 #include "environment.hpp"
@@ -177,6 +178,7 @@ JeepLiveInput Controls::sample(JeepLiveWorld& world) {
         }
         in.aircraft={c.throttle,c.yaw,c.pitch,c.roll};
         in.landSea=c;
+        in.soldier.jump=(held|pressed)&Jump; // c_PIAction on a mounted object.
         in.soldier.forward=c.throttle;in.soldier.strafe=c.yaw;
         in.soldier.mouseX=c.lookX;in.soldier.mouseY=c.lookY;
         if(pressed&Seat)in.seat=2;
@@ -213,37 +215,46 @@ Match::Match(const std::filesystem::path& level,int side,int chosen,unsigned cou
     const bool coop=match?match->versusAI:count>0;
     const std::string script=match?match->levelScript():(coop?"Coop.con":"Conquest.con");
     if(activeMod)overlay.mount(*activeMod,assets,script);
-    terrain=Terrain::load(assets,level.stem().string());
-    const std::string placement=coop?"SinglePlayer":"Conquest";
-    assets.levelScriptMode={LevelScriptMode::Role::ClientServer,coop?4u:2u};
+    const bool ctf=match&&match->captureTheFlag;
+    const std::string placement=coop?"SinglePlayer":ctf?"Ctf":"Conquest";
+    assets.levelScriptMode={LevelScriptMode::Role::ClientServer,coop?4u:ctf?1u:2u};
     if(match&&coop&&!match->cooperative)assets.levelScriptMode={LevelScriptMode::Role::Single,2};
+    if(match)assets.levelScriptMode.serverName=match->serverName;
+    terrain=Terrain::load(assets,level.stem().string());
     const auto& prefix=terrain.prefix;
-    auto fog=WorldFog::load(assets.text(prefix+"/init.con"));
+    levelRender=LevelRenderSettings::load(assets,prefix);
+    const auto& fog=levelRender.fog;
     assistReach=std::min(85.f,fog.enabled?std::min(fog.end*.92f,fog.viewDistance):fog.viewDistance);
-    demand(assets.contains(prefix+"/"+canonical(script)),"No co-op for this map. Choose 0 bots.");
+    demand(assets.contains(prefix+"/"+canonical(script)),coop?"No co-op for this map. Choose 0 bots.":"Missing selected game mode script.");
     const auto common=assets.text("objects/soldiers/common/commonsoldierdata.inc");
     fov=VehicleViewSettings::load(assets.text("Settings/Default/Controls/Land.con"),assets.text("Settings/VideoDefault.con")).fieldOfView;
     vehicleFov=fov;
     auto settings=SoldierPreviewSettings::load(common);
-    animations=loadArmedAnimations(assets);
+    animations=loadArmedAnimations(assets,script);
     cameras=SoldierPoseCameras::load(common);
     limits=SoldierLookLimits::load(common);
     contacts=loadContactMaterials(assets,"bf1942/game/materialmanagerdefine.con");
     demand(contacts.complete(),"Incomplete contact materials");
     progress(2);
     auto bindings=overlay.vehicleBindings();
-    scene=Scene::load(assets,prefix,&terrain,&bindings.liveStructures);
+    scene=Scene::load(assets,prefix,&terrain,&bindings.liveStructures,levelRender.objectLightmaps,&variant);
+    bindings.staticScene=&scene;
     scenery=std::make_unique<SceneAnimation>(scene);
     progress(3);
     conquest=ConquestCatalog::loadScript(assets,prefix,script,true);
     auto view=activeMod?overlay.vehicleView(*activeMod,assets,level):nullptr;
     {
         vehicles=VehicleModels::load(view?*view:assets,prefix,placement,conquest,true,bindings);
+        if(ctf){
+            demand(vehicles.levelSpawns&&!vehicles.levelSpawns->bases.empty(),"No flag bases in the selected capture-the-flag script");
+            conquest.bases=vehicles.levelSpawns->bases;
+            conquest.settings.scoreLimit=match->scoreLimit;
+        }
         overlay.resolveSources(vehicles);
     }
     if(coop)std::stable_partition(vehicles.vehicles.begin(),vehicles.vehicles.end(),
         [](const auto& m){return !m.spawnPlacement||!m.spawnPlacement->parent;});
-    kits=KitMenuProfile::load(assets,prefix);
+    kits=KitMenuProfile::load(assets,prefix,vehicles.roster);
     std::vector<std::string> names;
     for(auto& [id,list]:kits.teams)for(auto& [index,k]:list)names.push_back(k.objectTemplate);
     appendMapKitNames(names,vehicles);
@@ -340,7 +351,12 @@ Match::Match(const std::filesystem::path& level,int side,int chosen,unsigned cou
             try{
                 if(integrate)particles->integrateObjects(dt,g,wind);
                 else{
+                    retireArmorEffects();
                     updateEngineEffects();
+                    updateAttachedEffects();
+                    if(hasWearableEffects)updateWearableEffects(dt);
+                    weather.update(dt,camera);
+                    particles->setView(camera);
                     particles->update(dt,g,wind);
                 }
             }catch(const std::exception& e){
@@ -349,7 +365,7 @@ Match::Match(const std::filesystem::path& level,int side,int chosen,unsigned cou
         };
         world->effectsUpdated=[update](float dt){update(dt,false);};
         world->effectsIntegrated=[update](float dt){update(dt,true);};
-    }
+    }else world->effectsUpdated=[this](float){retireArmorEffects();};
     world->configureLifecycle(spawns,team);
     const bool hosted=match&&(!match->versusAI||match->cooperative);
     RespawnClock initial;
@@ -359,6 +375,7 @@ Match::Match(const std::filesystem::path& level,int side,int chosen,unsigned cou
     world->soldierSpawned=[this](SoldierPreview&){
         if(team!=world->playerState().team){
             team=world->playerState().team;
+            if(!kits.hasKit(team,kit))kit=kits.teams.at(team).begin()->first;
             hands=std::make_unique<SoldierFirstPersonModel>(assets,SoldierVisualDefinition::load(assets,
                 world->spawnCatalog().soldierTemplates.at(team)));
         }
@@ -443,6 +460,7 @@ HandheldModel* Match::selected(){
 
 void Match::bindSoldier(){
     hands->resetForSpawn();
+    hands->definition.rig->geometryDeclarations=inventory.geometryDeclarations;
     viewSerial=seatSerial=ikSerial=0;handsVisible=true;
     poseVehicle=nullptr;mounted.reset();
     body=std::make_unique<SoldierBodyVisualModel>(assets,hands->definition,animations.definitions,variant);
@@ -616,6 +634,10 @@ void Match::prepareTracks(){
             for(size_t n=0;n<model.nodes.size();++n){
                 auto& part=model.nodes[n];
                 if(part.animatedSkin.empty()||part.mesh.empty()||part.type!="animatedbundle")continue;
+                // A state-machine animation can attach effects to a bone
+                // without using the spring-driven track skinning path.
+                if(part.properties.count("setanimationstate")||part.properties.count("addskeletonik")||
+                   part.properties.count("useskeletonpartasmain"))continue;
                 if(part.animationBoneNodes.empty()&&(!part.properties.count("setanimatedtexturespeed")||
                    !part.properties.count("createskeleton")))continue;
                 auto src=vehicles.meshes.find(part.mesh);
@@ -857,12 +879,31 @@ void Match::loadEffects(VehicleModels& models,Vfs& resources){
             if(!p.endEffect.empty())roots.push_back(p.endEffect);
             for(auto& c:p.childEffects)roots.push_back(c.effect);
         }
+        if(models.effectBindings)for(const auto& [name,stages]:models.effectBindings->soldierDamage)
+            for(const auto& [threshold,entries]:stages)for(const auto& child:entries)
+                if(child.name!="none"&&!models.effectBindings->actionTemplates.count(child.name))roots.push_back(child.name);
+        std::set<std::string> wearableRoots,wearableSounds;
+        for(const auto& [id,kit]:inventory.kits)for(const auto& [name,part]:kit.kitPartDefinitions){
+            if(!part.active)continue;
+            for(const auto& child:part.children)
+                if(child.type=="effectbundle")wearableRoots.insert(child.name);
+            wearableSounds.insert(part.soundScripts.begin(),part.soundScripts.end());
+        }
+        hasWearableEffects=!wearableRoots.empty()||!wearableSounds.empty();
+        roots.insert(roots.end(),wearableRoots.begin(),wearableRoots.end());
+        for(const auto& script:wearableSounds)soundBank.load(resources,script,"");
         roots.push_back("e_explgas");
         effectSounds=VehicleEffectSounds::load(resources,models,soundBank,materials,roots);
         for(auto id:materials){
             auto names=effectSounds.collisionTemplateNames(id);roots.insert(roots.end(),names.begin(),names.end());
         }
         roots.insert(roots.end(),vehicles.vehicleEffectResources.begin(),vehicles.vehicleEffectResources.end());
+        // Ambient audio already owns scenery scripts. Only add the concrete
+        // scene variants to the visual catalogue, without a second audio voice.
+        std::set<std::string> sceneryEffects;
+        for(const auto& item:scene.objects)if(item.visible&&(item.type=="effectbundle"||item.type=="emitter"||item.type=="light"||item.type=="lensflare"))
+            sceneryEffects.insert(item.name);
+        roots.insert(roots.end(),sceneryEffects.begin(),sceneryEffects.end());
         particleData=ParticleEffects::load(resources,models,roots);
         for(auto& [name,range]:overlay.distantEffects())particleData.setDistantRange(name,range);
         particles=std::make_unique<ParticleScene>(particleData,effects);
@@ -870,6 +911,8 @@ void Match::loadEffects(VehicleModels& models,Vfs& resources){
         particles->onVisualError([](const std::string& source,const std::string& message){
             LOGI("Skipped effect component %s: %s",source.c_str(),message.c_str());
         });
+        particles->startScenery(scene);
+        weather.load(resources,levelRender.weatherCommands,particleData);
         LOGI("Particle sprites: %zu",particleData.spriteDefinitions());
     }catch(const std::exception& e){LOGI("Particle setup: %s",e.what());}
 }
@@ -967,7 +1010,10 @@ void Match::present(const VehicleWeaponEvent& e){
     auto stop=[&](){
         auto i=active.find(key);if(i==active.end())return;
         if(particles)particles->stop(i->second.id);
-        for(auto& s:i->second.sounds)if(world->weaponSound){s.stop=true;world->weaponSound(s);}
+        if(world->weaponSound)for(auto& sound:i->second.sounds){
+            sound.event.stop=true;
+            world->weaponSound(sound.event);
+        }
         active.erase(i);
     };
     auto start=[&](const std::string& name,bool attached,bool hit){
@@ -984,7 +1030,7 @@ void Match::present(const VehicleWeaponEvent& e){
             if(hit){s.controls.engine=e.speed;s.controls.speed=s.controls.external1=e.angle;}
             if(!attached)s.playback=GameplaySoundEvent::Playback::Detached;
             world->weaponSound(s);
-            if(attached)instance.sounds.push_back(std::move(s));
+            if(attached)instance.sounds.push_back({std::move(s),sound.relative});
         }
         if(attached)active[key]=std::move(instance);
     };
@@ -1007,7 +1053,9 @@ void Match::present(const VehicleWeaponEvent& e){
                 else particles->move(i->second.id,pose,e.velocity);
             }
             setView(i->second.id);
-            if(moveSound)for(auto& s:i->second.sounds)moveSound(s.owner,pose,std::nullopt);
+            // Each sound may belong to a differently placed child bundle.
+            if(moveSound)for(const auto& sound:i->second.sounds)
+                moveSound(sound.event.owner,pose*sound.relative,std::nullopt);
         }
         break;
     default:break;
@@ -1054,8 +1102,202 @@ void Match::updateEngineEffects(){
         return false;
     }),engineEffects.end());
 }
+// ActiveKitPart physics owns the trigger, cooldown and stance masks. Sample
+// that state once per simulation tick for both the player and other soldiers.
+void Match::updateWearableEffects(float dt){
+    using K=VehicleWeaponEvent::Kind;
+    auto stop=[&](WearableEffects& state){
+        for(const auto& source:state.sources){
+            VehicleWeaponEvent e;e.owner=source.owner;e.kind=K::ProjectileStop;present(e);
+        }
+        state.sources.clear();
+    };
+    for(auto& [id,state]:wearableEffects)state.seen=false;
+    auto update=[&](size_t id,const auto& hand,const SoldierPreview* actor,const SoldierBodyVisualModel* visual){
+        auto* inv=hand.inventory.get();
+        if(!inv||!inv->hasActiveParts()||!actor||!visual||actor->removed()||actor->dead()||actor->seated())return;
+        const auto& pose=visual->body.skeleton();
+        const auto worldPose=actor->state().object.worldTransform();
+        for(const auto& part:inv->activeParts()){
+            const auto& def=*part.definition;
+            const int bone=pose.find(def.bone);
+            if(bone<0||size_t(bone)>=pose.world.size())continue;
+            const auto root=originalMatrixMultiply(soldierRigidPartRoot(pose.world[bone]),worldPose);
+            auto& state=wearableEffects[{id,part.slot}];
+            if(state.kit!=hand.kitOwner){stop(state);state={};state.kit=hand.kitOwner;}
+            const auto& properties=*def.active;
+            const bool firing=part.state.mode==0;
+            if(firing&&!state.firing){
+                // Detached launch samples finish even for a single input tick.
+                if(world->weaponSound)for(const auto& script:def.soundScripts){
+                    GameplaySoundEvent s;s.owner=++serial;s.performance=script;
+                    s.pose=root;s.position=root.columns[3].xyz;s.attachToListener=id==0;
+                    s.playback=GameplaySoundEvent::Playback::Detached;world->weaponSound(s);
+                }
+                state.remaining=std::max(0.f,properties.burstTime.value_or(0.f));
+            }
+            state.firing=firing;state.seen=true;
+            if(firing)state.remaining=std::max(state.remaining,properties.effectPersistenceFrames/30.f);
+            const bool enabled=part.state.mode!=4&&(firing||state.remaining>0);
+            if(enabled!=state.active){stop(state);state.active=enabled;}
+            state.remaining=std::max(0.f,state.remaining-dt);
+            const bool start=state.sources.empty();
+            if(start)for(size_t i=0;i<def.children.size();++i){
+                const auto& child=def.children[i];
+                if(child.type!="effectbundle"||!inv->wearingChild(part.slot,i))continue;
+                const bool idle=child.name==canonical(properties.defaultEffect);
+                if(idle!=enabled)state.sources.push_back({i,++serial});
+            }
+            for(const auto& source:state.sources){
+                const auto& child=def.children[source.child];
+                VehicleWeaponEvent e;e.owner=source.owner;e.kind=start?K::ProjectileStart:K::ProjectileMove;
+                if(start)e.effect=child.name;
+                e.world=originalMatrixMultiply(child.relative,root);
+                e.velocity=actor->state().physics.velocity;present(e);
+            }
+        }
+    };
+    update(0,world->localPlayerOwner().hand,soldier.get(),body.get());
+    if(bots)for(size_t i=0;i<bots->botCount();++i){
+        const auto& bot=bots->bot(i);
+        if(bot.hand.inventory&&bot.hand.inventory->hasActiveParts())
+            update(i+1,bot.hand,bot.soldier(),bots->body(i));
+    }
+    for(auto it=wearableEffects.begin();it!=wearableEffects.end();){
+        if(it->second.seen){++it;continue;}
+        stop(it->second);it=wearableEffects.erase(it);
+    }
+}
+// The spring callback only latches a transition. Start, move and stop the
+// emitters at the same simulation boundary as the other vehicle visuals.
+void Match::updateAttachedEffects(){
+    for(auto it=attachedEffects.begin();it!=attachedEffects.end();){
+        const auto id=it->first;
+        auto& item=it->second;
+        auto stop=[&]{
+            if(!item.running)return;
+            particles->stop(id);
+            if(world->weaponSound)for(auto& event:item.sounds){
+                event.stop=true;world->weaponSound(event);
+            }
+            item.sounds.clear();
+            item.running=false;
+        };
+        if(!item.requested||item.model>=world->modelCount()||world->modelRemoved(item.model)){
+            stop();it=attachedEffects.erase(it);continue;
+        }
+        auto& body=world->dynamics(item.model);
+        const auto& source=item.source;
+        try{
+            if(body.destroyed(item.node)){stop();it=attachedEffects.erase(it);continue;}
+            if(source.engineControlled&&!body.engineState(item.node).running){
+                stop();++it;continue;
+            }
+            const auto pose=originalMatrixMultiply(source.relative,body.graph.nodes[item.node]->object.worldTransform());
+            const V3 position=pose.columns[3].xyz;
+            const auto root=body.graph.nodes.front()->object.worldPosition();
+            const auto eye=camera.columns[3].xyz;
+            if(!item.running){
+                item.running=true;
+                if(world->weaponSound)for(const auto& sound:effectSounds.effect(source.effect)){
+                    GameplaySoundEvent event;event.owner=++serial;event.performance=sound.performance;
+                    event.pose=originalMatrixMultiply(sound.relative,pose);
+                    event.position=event.pose->columns[3].xyz;
+                    world->weaponSound(event);item.sounds.push_back(std::move(event));
+                }
+                auto velocity=rootTangentSpeed(position,root,body.body.linear.velocity,body.body.angular.velocity);
+                particles->start(id,source.effect,pose,velocity);
+                particles->initializeRenderVisibility(id,eye);
+            }else{
+                if(moveSound&&!item.sounds.empty()){
+                    const auto& defs=effectSounds.effect(source.effect);
+                    for(size_t i=0;i<item.sounds.size();++i)
+                        moveSound(item.sounds[i].owner,originalMatrixMultiply(defs[i].relative,pose),std::nullopt);
+                }
+                particles->visualUpdate(id,simd_distance(position,eye));
+            }
+            particles->followRigidBody(id,pose,root,body.body.linear.velocity,body.body.angular.velocity);
+        }catch(const std::exception& error){
+            LOGI("Attached effect %s: %s",source.effect.c_str(),error.what());
+            stop();it=attachedEffects.erase(it);continue;
+        }
+        ++it;
+    }
+}
+static uint64_t armorEffectOwner(size_t model,size_t node,size_t slot) {
+    return (uint64_t(model+1)<<40)|(uint64_t(node+1)<<20)|uint64_t(slot+1);
+}
+void Match::retireArmorEffects(size_t replacing){
+    if(armorEffects.empty())return;
+    auto it=replacing==SIZE_MAX?armorEffects.begin():armorEffects.lower_bound({replacing,0});
+    while(it!=armorEffects.end()){
+        const auto [model,node]=it->first;
+        if(replacing!=SIZE_MAX&&model!=replacing)break;
+        bool gone=model==replacing||model>=world->modelCount()||world->modelRemoved(model);
+        if(!gone){
+            const auto& body=world->dynamics(model);
+            const auto& parts=body.graph.model.nodes;
+            gone=node>=parts.size();
+            // A destroyed hull is still a live wreck. Wait for actual disposal
+            // of this armor component or any ancestor that owns its subtree.
+            for(int i=int(node);!gone&&i>=0;i=parts[i].parent){
+                const auto a=body.armor.find(size_t(i));
+                gone=a!=body.armor.end()&&a->second.removed;
+            }
+        }
+        if(!gone){++it;continue;}
+        auto& stage=*it->second;
+        if(particles)for(size_t n=0;n<stage.visual.effects.size();++n)
+            particles->releaseOwner(armorEffectOwner(model,node,n));
+        if(world->weaponSound)for(size_t n=0;n<stage.sound.sounds.size();++n){
+            GameplaySoundEvent end;
+            end.owner=armorEffectOwner(model,node,n);
+            end.performance=stage.sound.sounds[n].performance;
+            end.stop=true;end.playback=GameplaySoundEvent::Playback::Detached;
+            world->weaponSound(end);
+        }
+        stage={};
+        it=armorEffects.erase(it);
+    }
+}
 void Match::bindVehicleEffects(size_t model){
+    retireArmorEffects(model);
     auto* vehicle=&world->dynamics(model);
+    if(particles){
+        const auto& def=vehicle->graph.model;
+        auto owner=[model](size_t node,size_t index){
+            return (uint64_t(2)<<60)|(uint64_t(model+1)<<40)|(uint64_t(node+1)<<20)|uint64_t(index+1);
+        };
+        bool hasContacts=false;
+        for(size_t i=0;i<def.nodes.size();++i){
+            const auto& node=def.nodes[i];
+            const auto& list=particleData.attached(node);
+            if(list.empty())continue;
+            if(node.type=="spring"){hasContacts=true;continue;}
+            // Firearms and selected engine LOD branches already own their
+            // emitters. Do not run the high-detail mesh's copy a second time.
+            bool owned=false;
+            for(int n=int(i);n>=0&&!owned;n=def.nodes[n].parent){
+                const auto& part=def.nodes[n];
+                if(part.type=="firearms"||part.type=="handfirearms"||part.type=="projectile")owned=true;
+                else if(part.type=="lodobject")for(const auto& visual:def.engineRender)
+                    if(visual.lodNode==size_t(n)){owned=true;break;}
+            }
+            if(owned)continue;
+            for(size_t n=0;n<list.size();++n)
+                attachedEffects.try_emplace(owner(i,n),AttachedEffect{model,i,list[n]});
+        }
+        if(hasContacts)vehicle->springEffectTransition=[this,model,vehicle,owner](size_t node,int previous,int material,bool absent){
+            const auto& list=particleData.attached(vehicle->graph.model.nodes[node]);
+            for(size_t n=0;n<list.size();++n){
+                const auto& fx=list[n];
+                const auto change=originalSpringEffectMessage(previous,material,absent,particleData.workOnMaterials(fx.effect));
+                if(!change)continue;
+                if(*change)attachedEffects.try_emplace(owner(node,n),AttachedEffect{model,node,fx}).first->second.requested=true;
+                else if(auto it=attachedEffects.find(owner(node,n));it!=attachedEffects.end())it->second.requested=false;
+            }
+        };
+    }
     if(particles)for(size_t i=0;i<vehicle->graph.model.engineRender.size();++i){
         const auto& levels=vehicle->graph.model.engineRender[i].levels;
         for(size_t l=0;l<levels.size();++l)for(size_t n=0;n<levels[l].size();++n){
@@ -1080,12 +1322,7 @@ void Match::bindVehicleEffects(size_t model){
     for(auto& [part,armor]:vehicle->armor){
         // A stage can have more than one attached sound. Preserve individual
         // owner IDs across updates and stop only the stage that changed.
-        struct State {
-            ArmorSoundSelection sound;
-            ArmorParticleSelection visual;
-            bool initialized=false,committed=false;
-        };
-        auto state=std::make_shared<State>();
+        auto state=std::make_shared<ArmorEffectStage>();
         auto update=[this,vehicle,index=part,model,state](bool exploding){
             auto& a=vehicle->armor.at(index);
             const auto& node=vehicle->graph.model.nodes[index];
@@ -1093,7 +1330,7 @@ void Match::bindVehicleEffects(size_t model){
             const bool destroyed=exploding||a.destroyed;
             const float hp=destroyed?0.f:a.hitpoints;
             const float fraction=a.maxHitpoints>0?std::clamp(1-hp/a.maxHitpoints,0.f,1.f):0.f;
-            auto owner=[&](size_t n){return (uint64_t(model+1)<<40)|(uint64_t(index+1)<<20)|uint64_t(n+1);};
+            auto owner=[&](size_t n){return armorEffectOwner(model,index,n);};
             auto send=[&](const ArmorSoundSelection& stage,bool stop){
                 if(!world->weaponSound)return;
                 for(size_t n=0;n<stage.sounds.size();n++){
@@ -1121,10 +1358,21 @@ void Match::bindVehicleEffects(size_t model){
                         state->visual=std::move(visual);
                         for(size_t n=0;n<state->visual.effects.size();n++){
                             auto& fx=state->visual.effects[n];
-                            particles->start(owner(n),fx.effect,transform*fx.relative,vehicle->body.linear.velocity,fraction);
+                            particles->start(owner(n),fx.effect,transform*fx.relative,vehicle->body.linear.velocity,fraction,vehicle->graph.model.team);
                         }
                     }
-                }catch(const std::exception& e){LOGI("Vehicle visual %s: %s",node.name.c_str(),e.what());state->visual={};}
+                }catch(const std::exception& e){
+                    LOGI("Vehicle visual %s: %s",node.name.c_str(),e.what());
+                    for(size_t n=0;n<state->visual.effects.size();++n)particles->stop(owner(n));
+                    state->visual={};
+                }
+                const bool active=!state->visual.effects.empty()||!state->sound.sounds.empty();
+                if(active!=state->tracked){
+                    const auto key=std::make_pair(model,index);
+                    if(active)armorEffects.emplace(key,state);
+                    else armorEffects.erase(key);
+                    state->tracked=active;
+                }
                 state->initialized=true;state->committed=destroyed;
             }
             if(moveSound)for(size_t n=0;n<state->sound.sounds.size();n++)

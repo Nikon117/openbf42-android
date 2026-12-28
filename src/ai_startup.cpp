@@ -16,10 +16,12 @@ std::vector<std::string> originalConsoleArguments(const std::string& text){
     std::vector<std::string> out;size_t i=0;
     while(i<text.size()){
         while(i<text.size()&&(text[i]==' '||text[i]=='\t'))++i;if(i==text.size())break;
-        bool quoted=false,closed=false;std::string word;
-        while(i<text.size()) {char c=text[i++];if(c=='"'){if(quoted){closed=true;break;}quoted=true;}
+        // Each invocation receives one console line. A missing closing
+        // quote consumes the rest of this argument, never the next command.
+        bool quoted=false;std::string word;
+        while(i<text.size()) {char c=text[i++];if(c=='"'){if(quoted)break;quoted=true;}
             else if(!quoted&&(c==' '||c=='\t'))break;else word+=c;}
-        demand(!quoted||closed,"No closing quote in console argument");out.push_back(std::move(word));
+        out.push_back(std::move(word));
     }return out;
 }
 std::optional<std::string> originalAiStartupConstant(const std::string& name){
@@ -104,6 +106,42 @@ bool AiStartupConsole::setVariable(const std::string& key,const std::string& val
 }
 bool AiStartupConsole::run(const AiStartupInvocation& invocation){return executeFile(invocation,false);}
 bool AiStartupConsole::include(const AiStartupInvocation& invocation){return executeFile(invocation,true);}
+// Most files never need this check. Some authored scripts use annotated
+// conditions with end-of-line rem text. Retry their nested branches only
+// if the entire file has locally paired blocks. Other files can depend on
+// the retail skipped-branch counter, including deliberately unpaired chains.
+struct AiStartupConsole::SourceConditions {
+    const std::string& text;
+    std::optional<bool> checked;
+    bool annotatedBlocks(){
+        if(checked)return *checked;
+        checked=false;
+        unsigned comments=0;
+        bool annotated=false;
+        std::vector<bool> hadElse;
+        std::istringstream input(text);
+        for(std::string raw;std::getline(input,raw);){
+            std::istringstream tokens(raw);
+            std::string command;tokens>>command;command=lower(command);
+            if(command=="beginrem"){++comments;continue;}
+            if(command=="endrem"){if(!comments)return false;--comments;continue;}
+            if(comments)continue;
+            if(command=="if")hadElse.push_back(false);
+            else if(command=="elseif"||command=="else"){
+                if(hadElse.empty()||hadElse.back())return false;
+                if(command=="else")hadElse.back()=true;
+            }else if(command=="endif"){
+                if(hadElse.empty())return false;
+                hadElse.pop_back();
+            }else continue;
+            const auto terms=originalConsoleArguments(raw);
+            const size_t end=command=="if"||command=="elseif"?4:1;
+            annotated|=terms.size()>end&&lower(terms[end])=="rem";
+        }
+        checked=annotated&&!comments&&hadElse.empty();
+        return *checked;
+    }
+};
 void AiStartupConsole::executeLine(AiStartupSource source,const std::string& text){line(std::move(source),text);}
 size_t AiStartupConsole::pushSourceScope(){
     demand(scopes_.size()<10,"Native guard: original console depth9 exceeded");
@@ -141,16 +179,20 @@ bool AiStartupConsole::executeFile(const AiStartupInvocation& invocation,bool in
     auto& vars=scopes_.back().variables;unsigned count=0;
     // addVariable assigns an existing entry before returning false (2926e4..2926f4).
     // An include therefore updates these names in its caller, including empty arguments.
-    for(unsigned n=0;n<8;++n){vars["v_arg"+std::to_string(n+1)]=invocation.args[n];if(!invocation.args[n].empty())count=n+1;}
+    for(size_t n=0;n<invocation.args.size();++n){
+        vars["v_arg"+std::to_string(n+1)]=invocation.args[n];
+        if(!invocation.args[n].empty())count=unsigned(n+1);
+    }
     vars["v_noarg"]=std::to_string(count);vars["v_result"]="";
     // OldConsole hashes the complete file first, then constructs the command
     // string from a NUL-terminated buffer (run 0x29bc24, include 0x29c564).
     if(const auto end=content->find('\0');end!=std::string::npos)content->resize(end);
+    SourceConditions conditions{*content,{}};
     std::istringstream lines(*content);std::string text;size_t number=0;
-    while(std::getline(lines,text)){++number;if(!text.empty()&&text.back()=='\r')text.pop_back();line({path,number},text);}
+    while(std::getline(lines,text)){++number;if(!text.empty()&&text.back()=='\r')text.pop_back();line({path,number},text,&conditions);}
     if(!included)popSourceScope(depth);workingPath=oldPath;return true;
 }
-void AiStartupConsole::line(AiStartupSource source,const std::string& text){
+void AiStartupConsole::line(AiStartupSource source,const std::string& text,SourceConditions* conditions){
     bool structural=false,enteringIf=false,testingElseIf=false;
     auto rejectCondition=[&](){
         // An unresolved condition must not fall through into either
@@ -175,7 +217,7 @@ void AiStartupConsole::line(AiStartupSource source,const std::string& text){
             const auto end=text.find(command)+command.size();
             if(end<text.size())expanded+=" "+text.substr(end+1,256);
             expandingAlias_=true;
-            line(std::move(source),expanded);
+            line(std::move(source),expanded,conditions);
             expandingAlias_=false;
             return;
         }
@@ -203,7 +245,10 @@ void AiStartupConsole::line(AiStartupSource source,const std::string& text){
         if(current.condition&&!current.execute){
             if(name=="if"){++current.skippedIf;return;}
             if(name!="else"&&name!="elseif"&&name!="endif")return;
-            if(current.skippedIf){--current.skippedIf;return;}
+            if(current.skippedIf){
+                if(name=="endif"||!conditions||!conditions->annotatedBlocks())--current.skippedIf;
+                return;
+            }
         }
         const bool internal=structural||name=="run"||name=="const"||name=="var"||name=="echo"||name=="return"||
             name=="alias"||name=="unalias"||name=="listalias"||name=="console.userelativepaths"||name.substr(0,2)=="v_";
@@ -224,6 +269,15 @@ void AiStartupConsole::line(AiStartupSource source,const std::string& text){
             diagnostics.push_back({source,"Recovered missing end quote on texture path: "+text.substr(quote+1),true});
         }else words=originalConsoleArguments(text);
         words.erase(words.begin());
+        // Never trim quoted command data or a comparison whose operand is
+        // the literal "rem". Only a complete condition can have a tail.
+        if(name=="if"||name=="elseif"||name=="else"||name=="endif"){
+            const size_t n=name=="if"||name=="elseif"?3:0;
+            if(words.size()>n&&lower(words[n])=="rem"){
+                diagnostics.push_back({source,"Recovered trailing rem on "+command,true});
+                words.resize(n);
+            }
+        }
         const auto arrow=std::find(words.begin(),words.end(),"->");
         if(excluded&&arrow==words.end())return;
         std::optional<std::string> target;
@@ -263,6 +317,14 @@ void AiStartupConsole::line(AiStartupSource source,const std::string& text){
                 if(it->second=="host"||it->second=="client")words[0]=it->second;
                 break;
             }
+            // Standalone ObjectTemplate scripts have no enclosing mode runner.
+            // Resolve only role guards, without changing the argument list.
+            if(words[0].empty()&&readProperty&&lower(source.file).rfind("objects/",0)==0){
+                if(auto mode=readProperty("game.gamemode")){
+                    if(*mode=="GMClient")words[0]="client";
+                    else if(*mode=="GMSingle"||*mode=="GMServer"||*mode=="GMClientServer")words[0]="host";
+                }
+            }
         }
         if(name=="echo"||target){
             std::string output;
@@ -271,7 +333,19 @@ void AiStartupConsole::line(AiStartupSource source,const std::string& text){
             }else if(name=="utils.expr")output=expression(words)?"1":"0";
             else{
                 const auto value=readProperty?readProperty(name):std::nullopt;
-                if(!value)throw std::runtime_error("No result provider for redirected console property "+command);
+                if(!value){
+                    // Win32 OldConsole (0x59d950, 0x59f1c6) splits only at
+                    // the first dot. There is no server object and controlMap
+                    // exposes methods, never nested map/button properties.
+                    // A rejected query leaves its destination unchanged.
+                    if(name.rfind("server.",0)==0||
+                       (name.rfind("controlmap.",0)==0&&name.find('.',11)!=std::string::npos))
+                        throw OriginalConsoleError("Unknown object or method: "+command);
+                    // Registered as void(bool), not a reversible property.
+                    if(name=="game.setenvironmentmapping")
+                        throw OriginalConsoleError("Too few arguments for "+command+" (expected one boolean)");
+                    throw std::runtime_error("No result provider for redirected console property "+command);
+                }
                 output=*value;
             }
             if(target&&!setVariable(*target,output))current.variables.emplace(*target,std::move(output));
@@ -334,8 +408,12 @@ void AiStartupConsole::line(AiStartupSource source,const std::string& text){
         if(name=="endif"){if(!words.empty()||!current.condition)throw OriginalConsoleError("endIf without if or with arguments");scopes_.pop_back();return;}
         if(name=="return"){demand(words.empty(),"Unsupported return arguments");current.returned=true;return;}
         if(name=="run"||name=="include"){
-            demand(!words.empty()&&words.size()<=5,"Unsupported run/include argument count (admitted: file plus up to four arguments)");
-            AiStartupInvocation nested;nested.file=words.front();for(size_t n=1;n<words.size();++n)nested.args[n-1]=words[n];
+            // Win32 0x59d950 dispatches both operations with a file and
+            // up to eight script arguments. Reject overflow before copying.
+            AiStartupInvocation nested;
+            if(words.empty()||words.size()>nested.args.size()+1)
+                throw OriginalConsoleError("Expected a file and up to eight arguments for "+command);
+            nested.file=words.front();for(size_t n=1;n<words.size();++n)nested.args[n-1]=words[n];
             if(name=="run")run(nested);else include(nested);return;
         }
         if(name=="console.userelativepaths"){

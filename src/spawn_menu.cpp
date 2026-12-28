@@ -25,7 +25,7 @@ struct Number {
         const float x=a->value(values);if(op=="NotData")return x==0;
         const float y=b->value(values);
         if(op=="Multiply")return x*y;
-        if(op=="DivData"){demand(y!=0,"Zero menu divisor");return x/y;}
+        if(op=="DivData")return menuQuotient(x,y);
         if(op=="AddData")return x+y;if(op=="SubData")return x-y;
         if(op=="EqualData")return x==y;if(op=="NotEqualData")return x!=y;
         if(op=="LessData")return x<y;if(op=="LessEqualData")return x<=y;
@@ -80,6 +80,11 @@ struct Menu: MemeRecords {
         if(t=="BoolData")n.fallback=v.u8()!=0;
         else if(t=="IntData")n.fallback=float(int32_t(v.u32()));
         else if(t=="FloatData")n.fallback=v.f32();
+        else if(t=="FloatRefData"){
+            // A reference carries the binding only, not an initial value.
+            demand(r.size==8&&!n.binding.empty(),"Invalid menu float reference");
+            return n;
+        }
         else if(t=="MulData"){
             n.op=t;const auto first=record(p+8),second=record(p+8+first.size);
             if(!type(first).empty())n.a=std::make_shared<Number>(number(first.at));
@@ -100,7 +105,7 @@ struct Menu: MemeRecords {
             Reader v{b,p+8,p+r.size};out.fallback=v.string();while(!out.fallback.empty()&&out.fallback.back()==0)out.fallback.pop_back();
         } else if(t=="WstringData") {
             Reader v{b,p+8,p+r.size};const auto count=v.count(4096);for(uint32_t i=0;i<count;++i){const auto c=v.u16();if(!c)continue;if(c<128)out.fallback+=char(c);else if(c<2048){out.fallback+=char(0xc0|(c>>6));out.fallback+=char(0x80|(c&63));}else{out.fallback+=char(0xe0|(c>>12));out.fallback+=char(0x80|((c>>6)&63));out.fallback+=char(0x80|(c&63));}}
-        } else if(t=="IntData"||t=="FloatData") {out.numeric=true;out.number=number(p);}
+        } else if(t=="IntData"||t=="FloatData"||t=="FloatRefData") {out.numeric=true;out.number=number(p);}
         else throw std::runtime_error("Unsupported spawn-menu text: "+t);
         return out;
     }
@@ -344,8 +349,8 @@ struct Menu: MemeRecords {
             else if(t=="PictureNode"){size_t z=q;item.draw.texture=shortString(z);}
             else if(t=="VariablePictureNode"||t=="BfVariablePictureNode"){
                 item.text=text(q);
+                item.variablePicture=true;
                 if(t=="BfVariablePictureNode"){
-                    item.variablePicture=true;
                     // 0x607a88 streams picture-string then redraw binding.
                     // The native UI resolves the current string every paint;
                     // its texture cache replaces the original redraw latch.
@@ -447,7 +452,7 @@ SpawnMenuProfile SpawnMenuProfile::conquestFromMenu(const Bytes& bytes) {
 }
 void bindConquestHud(SpawnMenuView& view,const ConquestState& state,
     const std::string& alliedFlag,const std::string& axisFlag,bool mapFullscreen,const std::array<bool,3>& blink) {
-    bindTeamScoreHud(view,state.tickets(),conquestControlHud(state),alliedFlag,axisFlag,state.playing(),!mapFullscreen,blink);
+    bindTeamScoreHud(view,state.teamScores(),conquestControlHud(state),alliedFlag,axisFlag,state.playing(),!mapFullscreen,blink);
 }
 void bindTeamScoreHud(SpawnMenuView& view,const std::array<int,3>& scores,const std::vector<int>& row,
     const std::string& alliedFlag,const std::string& axisFlag,bool playing,bool showControlPoints,const std::array<bool,3>& blink) {
@@ -455,6 +460,9 @@ void bindTeamScoreHud(SpawnMenuView& view,const std::array<int,3>& scores,const 
     // Score::outputScore44faa0..44fac0 uses MenuMapNode::getFullscreen;
     // neither selected scout camera nor view mode17 suppresses this strip.
     n["ShowTicket"]=playing;n["ControlPoint/ShowControlPoints"]=showControlPoints;
+    // Some menus nest the clock in the score strip. Its dedicated pass
+    // owns visibility and the formatted value, including unlimited rounds.
+    n["Time/ShowTime"]=0;s["Time/Time"].clear();
     s["AlliedTicket"]=std::to_string(scores[2]);s["AxisTicket"]=std::to_string(scores[1]);
     s["AlliedTicketFlag"]=alliedFlag;s["AxisTicketFlag"]=axisFlag;
     n["Radio/NumberOfControlPoints"]=float(row.size());
@@ -657,6 +665,7 @@ SpawnMenuProfile SpawnMenuProfile::boundHudFromMenu(const Bytes& bytes,bool scop
             m.names[type].rfind("dice::meme::",0)==0)records.push_back({p,size,name,type});
     }
     auto impl=std::make_shared<Impl>();Menu::Record subtree{};
+    std::vector<Menu::Record> selectedTrees;
     if(binding=="CrossHair/HitIndicationTime"){
         for(const auto& value:records)if(m.binding(value)==binding){
             demand(!subtree.at&&m.type(value)=="FloatData"&&value.size==12,"Invalid hit indication time binding");
@@ -686,11 +695,16 @@ SpawnMenuProfile SpawnMenuProfile::boundHudFromMenu(const Bytes& bytes,bool scop
                     m.binding(m.record(m.afterNext(parent)))=="ShowMineIcon")mine=true;
                 if(mine)continue;
             }
-            demand(!subtree.at,"Ambiguous original bound HUD subtree");subtree=r;
+            // One command can gate several independent HUD groups. Nested
+            // children are already visited when walking their parent's body.
+            bool nested=false;
+            for(const auto& parent:selectedTrees)
+                if(r.at>=m.afterNext(parent)&&r.at<parent.at+parent.size){nested=true;break;}
+            if(!nested)selectedTrees.push_back(r);
         }
     }
-    // Authored menus may omit this equipment feature.
-    if(subtree.at) {
+    if(subtree.at)selectedTrees.push_back(subtree);
+    for(const auto& subtree:selectedTrees) {
         std::array<float,4> rect{0,0,800,600};std::array<Number,4> color;for(auto& c:color)c.fallback=1;
         std::vector<Number> conditions;std::vector<std::array<Number,2>> offsets;
         for(const auto& r:records)if(r.at<subtree.at&&subtree.at<r.at+r.size) {
@@ -703,7 +717,7 @@ SpawnMenuProfile SpawnMenuProfile::boundHudFromMenu(const Bytes& bytes,bool scop
             }else if(type=="BfTransformNode") {
                 size_t q=m.afterNext(r);auto x=m.number(q);q+=m.record(q).size;auto y=m.number(q);q+=m.record(q).size;
                 if(q+8<=subtree.at){Reader v{bytes,q};rect[2]=v.f32();rect[3]=v.f32();offsets.push_back({x,y});}
-            }else if(type=="CullNode")conditions.push_back(m.number(m.afterNext(r)));
+            }else if(type=="CullNode"&&m.afterNext(r)<subtree.at)conditions.push_back(m.number(m.afterNext(r)));
         }
         m.walk(subtree.at,rect,conditions,color,impl->items,false,0,offsets);
         if(binding=="ServerMessage/ShowServerMessage"||binding=="ShowTicket"||binding=="Vehicle/ShowVehiclePlayers"||binding=="HitFromDir/HitFromDir"||binding=="Submarine/ShowSubmarine")m.walkUpdates(subtree.at,conditions,impl->updates);

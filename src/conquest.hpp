@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "vfs.hpp"
+#include "ai_startup.hpp"
 #include <optional>
 #include <simd/simd.h>
 #include <array>
@@ -22,6 +23,18 @@ struct ConquestControlPointDefinition {
     bool command(const std::string&,const std::string&);
     void applyName(const std::vector<std::string>& arguments,std::map<std::string,std::string>& retained);
 };
+struct CaptureFlagDefinition {
+    std::string base,flag;
+    int team=0;
+    simd::float3 position{},rotation{},flagOffset{},flagRotation{};
+    float captureRadius=0,pickupRadius=0,returnSeconds=0;
+};
+struct CaptureFlagState {
+    enum class Location {Home,Carried,Dropped} location=Location::Home;
+    int carrier=-1;
+    simd::float3 position{};
+    float remaining=0;
+};
 struct ConquestSettings {
     // The original server's initialized capacity, not the current population.
     int maxPlayers=16;
@@ -36,7 +49,18 @@ struct ConquestSettings {
     // Original +0x4ab: 0 compares normalized tickets, 1 forces team2,
     // other nonzero forces team1. Explicit caller input; not map inference.
     uint8_t forcedTimeLimitWinner=0;
+    bool captureTheFlag=false;
+    unsigned scoreLimit=0;
     void command(const std::string&,const std::string&);
+};
+// Effective declarations from Game::load and the selected mode, in execution
+// order. Multiple consumers share the same snapshot even with an asset overlay.
+struct LevelSoldierRoster {
+    std::map<int,std::string> skins;
+    std::map<std::pair<int,int>,std::string> kits;
+    std::map<int,simd::float3> cameras;
+    // Standalone callers with no selected game mode have only the level Init.
+    static std::shared_ptr<const LevelSoldierRoster> loadInit(Vfs&,const std::string& levelPrefix);
 };
 struct ConquestCatalog {
     ConquestSettings settings;
@@ -46,6 +70,10 @@ struct ConquestCatalog {
     // Actual selected entry, including team and game mode. Child filenames
     // alone cannot express ordered overlays, arguments or conditional runs.
     std::string startupScript;
+    std::vector<CaptureFlagDefinition> bases;
+    std::shared_ptr<const LevelSoldierRoster> roster;
+    // The placement and AI readers replay the same selected sources.
+    std::vector<AiStartupInvocation> supplementalScripts;
     // Bounded original base/init/conquest declaration projection, with
     // source/line diagnostics. Not the completed general CON interpreter.
     static ConquestCatalog load(Vfs&,const std::string& levelPrefix);
@@ -109,7 +137,8 @@ std::array<ConquestTeamAvailability,3> conquestAvailability(
 class ConquestState {
     ConquestCatalog catalog_;
     std::vector<ConquestControlPointState> points_;
-    std::array<int,3> tickets_={0,0,0};
+    std::array<int,3> tickets_={0,0,0},captures_={0,0,0};
+    std::vector<CaptureFlagState> flags_;
     std::array<float,3> rate_={0,0,0},countdown_={0,0,0},initialTotal_={0,0,0};
     std::array<bool,3> bleeding_={false,false,false};
     float endRate_=1000;
@@ -119,6 +148,11 @@ public:
     const ConquestCatalog& catalog() const{return catalog_;}
     const std::vector<ConquestControlPointState>& points() const{return points_;}
     const std::array<int,3>& tickets() const{return tickets_;}
+    const auto& teamScores() const{return catalog_.settings.captureTheFlag?captures_:tickets_;}
+    const auto& flags() const{return flags_;}
+    int flagCarriedBy(int id) const;
+    // Returns the scoring player and team for each completed flag capture.
+    std::vector<std::pair<int,int>> advanceFlags(float dt,const std::vector<ConquestPlayer>&);
     const std::array<float,3>& ticketCountdowns() const{return countdown_;}
     const std::array<bool,3>& bleeding() const{return bleeding_;}
     int winner() const{return winner_;} // -1 playing, 0 draw, 1/2 winner

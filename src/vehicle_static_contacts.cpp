@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "vehicle_static_contacts.hpp"
+#include "scenery_collision.hpp"
 #include "object_world_registry.hpp"
 #include "soldier_object.hpp"
 #include "object_line_query.hpp"
@@ -13,6 +14,7 @@ VehicleStaticContacts::VehicleStaticContacts(const Scene& scene,const ObjectWorl
     routing(schedule,binary,quad,otherBinary,otherQuad) {
     byGrid.reserve(scene.instances.size());
     for(const auto& instance:scene.instances) {
+        if(!instance.collisionEnabled)continue;
         const auto& mesh=scene.meshes.at(instance.mesh);if(mesh.collisionLods.empty())continue;
         auto shape=std::make_unique<Shape>();auto& s=*shape;
         s.obstacle=instance.type=="obstacle";s.objectId=instance.objectId;s.collisionGroups=instance.collisionGroups;
@@ -23,16 +25,12 @@ VehicleStaticContacts::VehicleStaticContacts(const Scene& scene,const ObjectWorl
         demand(std::fabs(simd::dot(w.columns[0].xyz,w.columns[1].xyz))<.0001f&&
             std::fabs(simd::dot(w.columns[0].xyz,w.columns[2].xyz))<.0001f&&
             std::fabs(simd::dot(w.columns[1].xyz,w.columns[2].xyz))<.0001f,"Unresolved scenery shear");
-        bool tree=instance.mesh.rfind("treemesh/",0)==0;
-        s.scale=scale;s.tree=tree;
+        s.scale=scale;
         if(instance.moving){s.sceneInstance=&instance;s.poseRevision=instance.poseRevision;movingShapes.push_back(&s);}
-        s.binding=std::make_unique<MeshCollisionBinding>(mesh.collisionLods,selections[instance.mesh],tree?MeshCollisionBinding::Kind::Tree:MeshCollisionBinding::Kind::Standard);
-        if(tree)s.binding->treeWorld=treeCollisionTransform(w,scale);else s.binding->standardScale=scale;
-        s.radius=GeometryBounds{mesh.bounds.minimum*scale,mesh.bounds.maximum*scale}.originRadius();
+        s.binding=bindSceneryCollision(mesh,selections[instance.mesh],scale);
+        s.radius=s.binding->geometry.radius();
         s.object.cachedBoundingRadius=s.radius;
         s.object.geometry=&s.binding->geometry;s.cache.owner=&s.object;
-        s.binding->geometry.radius=[p=&s]{return p->radius;};
-        s.binding->geometry.queryScale=[scale]()->std::optional<V3>{return scale;};
         s.grid={&s.object,[p=&s]{return p->radius;}};s.entry={&s.grid,0,0,nextGridId++};
         routing.bindFlagRouting(s.entry);routing.registerObject(s.entry);schedule.refresh(s.entry);
         byGrid.emplace(&s.grid,&s);shapes.push_back(std::move(shape));
@@ -48,7 +46,7 @@ void VehicleStaticContacts::synchronizeScene() {
             demand(std::fabs(simd::length(world.columns[axis].xyz)-s.scale[axis])<.0001f,"Animated scenery changed collision scale");
             world.columns[axis].xyz/=s.scale[axis];
         }
-        s.object.world=world;if(s.tree)s.binding->treeWorld=treeCollisionTransform(world,s.scale);
+        s.object.world=world;
         // The original relative-transform setter dispatches +0x24 with
         // 0x00500020 (0x7fe49c..7fe4b4). This flattened adapter has absolute
         // root poses; the same grid invalidation is drained in its next phase.
@@ -61,9 +59,8 @@ ObjectNode& VehicleStaticContacts::addMeshRoot(uint64_t identity,const std::stri
     auto shape=std::make_unique<Shape>();auto& s=*shape;s.objectId=identity;
     s.object.flags=flags;s.object.templateClass=templateClass;s.object.cachedBoundingRadius=.01f;
     if(!meshName.empty()){
-        s.binding=std::make_unique<MeshCollisionBinding>(mesh.collisionLods,selections[meshName]);s.binding->standardScale=scale;
-        s.radius=GeometryBounds{mesh.bounds.minimum*scale,mesh.bounds.maximum*scale}.originRadius();
-        s.binding->geometry.radius=[p=&s]{return p->radius;};s.binding->geometry.queryScale=[scale]()->std::optional<V3>{return scale;};
+        s.binding=bindSceneryCollision(mesh,selections[meshName],scale);
+        s.radius=s.binding->geometry.radius();
         s.object.geometry=&s.binding->geometry;
     }
     s.cache.owner=&s.object;
@@ -77,11 +74,15 @@ void VehicleStaticContacts::removeMeshRoot(ObjectNode& object) {
     schedule.queued.erase(std::remove(schedule.queued.begin(),schedule.queued.end(),&entry),schedule.queued.end());
     routing.unregisterObject(entry);byGrid.erase(&(*found)->grid);shapes.erase(found);candidates.objects.clear();reuse.reset();
 }
+// A vehicle's last contact can leave a shared scenery mesh on the coarse
+// hull. Trace sight and blast rays against the same openings as projectiles.
+// Meshes with a single collision level keep their normal query.
+static constexpr uint8_t sceneryRayLod=1;
 bool VehicleStaticContacts::intersectsLine(V3 start,V3 end) {
     synchronizeScene();
     CollisionTraversalContext context;std::vector<ObjectNode*> roots;
     for(auto& s:shapes)roots.push_back(&s->object);
-    return restrictedExitLineBlocked(start,end,roots,nullptr,context);
+    return restrictedExitLineBlocked(start,end,roots,nullptr,context,sceneryRayLod);
 }
 bool VehicleStaticContacts::explosionBlocked(V3 start,V3 direction,ObjectLineBatch* batch) {
     CollisionTraversalContext context;std::vector<ObjectNode*> roots;
@@ -89,7 +90,7 @@ bool VehicleStaticContacts::explosionBlocked(V3 start,V3 direction,ObjectLineBat
         synchronizeScene();roots.reserve(shapes.size());
         for(auto& s:shapes)roots.push_back(&s->object);
     }
-    return originalExplosionObjectBlocked(start,direction,roots,nullptr,context,batch);
+    return originalExplosionObjectBlocked(start,direction,roots,nullptr,context,batch,sceneryRayLod);
 }
 void VehicleStaticContacts::beginFrame(){synchronizeScene();schedule.drain(routing.calls());++stamp;reuse.reset();}
 void VehicleStaticContacts::pointSegmentQuad(V3 start,V3 direction,GridSegmentResults& out){quad.querySegment(start,direction,out);}

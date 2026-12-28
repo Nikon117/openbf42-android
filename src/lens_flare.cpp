@@ -42,6 +42,10 @@ AiStartupCommandResult applyLensFlareProperty(LensFlareDefinition& active,const 
         return {AiStartupCommandStatus::Applied,{}};
     }
     if(property=="flarescaledistance"||property=="setflarescaledistance"){count(1);active.scaleDistance=number(a[0]);return {AiStartupCommandStatus::Applied,{}};}
+    if(property=="setocclusionquadwidthheight"){
+        count(2);active.occlusionSize={number(a[0]),number(a[1])};
+        return {AiStartupCommandStatus::Applied,{}};
+    }
     if(property=="getnumflares"||property=="getnumcoronas"){count(0);return {AiStartupCommandStatus::Applied,{}};}
     const bool corona=property.rfind("setcorona",0)==0,flare=property.rfind("setflare",0)==0;
     if(!corona&&!flare)return {AiStartupCommandStatus::Unsupported,"Unrecovered LensFlare property: "+command.name};
@@ -63,7 +67,8 @@ AiStartupCommandResult applyLensFlareProperty(LensFlareDefinition& active,const 
     return {AiStartupCommandStatus::Applied,{}};
 }
 LensFlareScene readLensFlareScene(const AiStartupConsole::Reader& read,const std::string& entry,
-    const std::function<std::string(const std::string&)>& loadTexture,const SkyCommandObserver& observe){
+    const std::function<std::string(const std::string&)>& loadTexture,const SkyCommandObserver& observe,
+    const LevelScriptContext& context){
     LensFlareScene result;std::map<std::string,std::shared_ptr<LensFlareDefinition>> definitions;
     std::shared_ptr<LensFlareDefinition> active;std::optional<size_t> object;
     AiStartupConsole console(read,[&](const AiStartupCommand& command)->AiStartupCommandResult{
@@ -93,6 +98,7 @@ LensFlareScene readLensFlareScene(const AiStartupConsole::Reader& read,const std
         return applyLensFlareProperty(*active,command,loadTexture);
     });
     console.relativePaths=true;
+    console.readProperty=[&](const std::string& key){return context.readProperty(key);};
     console.projectCommand=[&](const std::string& name){return (observe&&(name=="sky.addcloud"||name.rfind("cloud.",0)==0))||name.rfind("objecttemplate.",0)==0||name=="object.create"||name=="object.name"||name=="object.position"||name=="object.absoluteposition"||name=="sky.setsun"||name=="sky.sunlightdirectionvec";};
     console.run({entry});result.diagnostics=std::move(console.diagnostics);return result;
 }
@@ -104,7 +110,7 @@ LensFlareScene LensFlareScene::load(Vfs& assets,const std::string& prefix){
             const auto path=paths.resolveWithFallback(assets,requested);
             requests.push_back({requested,path,missing});
             if(!images.count(path)){auto bytes=assets.read(path);images[path]=std::filesystem::path(path).extension()==".tga"?decodeMenuTGA(bytes):decodeDDS(bytes);}return path;
-        });
+        },{},assets.levelScriptMode);
     result.textures=std::move(images);result.textureRequests=std::move(requests);return result;
 }
 }

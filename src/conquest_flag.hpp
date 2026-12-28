@@ -18,6 +18,8 @@ class ConquestFlagModel {
     const VehicleModels::ControlPointRender* definition;
     Vfs* assets;
     std::vector<std::unique_ptr<Animated>> animated;
+    struct LinkedSkin {const Animated* parent;SkinnedMesh geometry;};
+    std::map<size_t,LinkedSkin> linked;
     std::vector<ConquestFlagDraw> draws_;
     int currentTeam=INT32_MIN;
     bool firstVisible=true;

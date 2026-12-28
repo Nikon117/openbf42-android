@@ -32,4 +32,14 @@ inline void runLevelObjectScripts(Vfs& assets,const std::string& prefix,AiStartu
     const auto path=originalArchivePath(prefix+"/Init.con");
     if(assets.contains(path))console.run({path});
 }
+// Most levels load StaticObjects separately from Init, after the shared
+// declarations. It can run other placement files and edit active templates.
+// Each projector reuses its own manager selection and actual console scopes.
+inline void runLevelStaticObjects(Vfs& assets,const std::string& prefix,AiStartupConsole& console){
+    if(prefix.empty())return;
+    const auto path=originalArchivePath(prefix+"/StaticObjects.con");
+    if(!assets.contains(path))return;
+    for(const auto& opened:console.opened)if(originalArchivePath(opened.file)==path)return;
+    console.run({path});
+}
 }

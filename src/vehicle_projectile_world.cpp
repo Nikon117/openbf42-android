@@ -7,13 +7,15 @@
 #include "object_identity_registry.hpp"
 #include "soldier_explosives.hpp"
 #include "artillery_spotting.hpp"
+#include "supply_depot.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #pragma STDC FP_CONTRACT OFF
 namespace bf {
 struct VehicleProjectileWorld::Entry {
     const VehicleProjectileDefinition* definition=nullptr;
-    bool staticPoint=false;
+    bool fixedMarker=false,spawnerRoot=false;
     uint64_t identity=0;
     std::optional<int> firingPlayer;
     const VehicleWeaponDefinition* firingWeapon=nullptr;
@@ -32,8 +34,11 @@ struct VehicleProjectileWorld::Entry {
     PointProjectileContacts contacts;
     VehicleModel model;
     std::unique_ptr<PassiveVehiclePhysics> full;
+    std::vector<std::pair<size_t,SupplyDepotState>> depots;
     V3 launchPosition={0,0,0},scale={1,1,1};
     float activationTimer=0,activationWorldTime=0,immersion=0;
+    uint32_t activation=0,ageTicks=0;
+    std::shared_ptr<const VehicleModel> visualVariant;
     ProjectileObject observation(ObjectNode& object) const {
         return {identity,definition,&object,firingPlayer,objectId(),firingWeapon,activationWorldTime,damageTemplate,
                 modProfile?modProfile->targetId:std::nullopt,modProfile?modProfile->impactProfile:std::string{},proximityTarget};
@@ -42,8 +47,8 @@ struct VehicleProjectileWorld::Entry {
     // object survives a despawn, a pool reset or the end of the round.
     struct Attachment {uint64_t handle;M4 local;};
     std::optional<Attachment> attached;
-    bool childSpawnersRegistered=false,persistentChildEffects=false;
-    bool active=false,tracerFinished=false,ended=false,pooled=false,destroyPending=false,listed=false,stopAtDestruction=false;
+    bool childSpawnersRegistered=false;
+    bool active=false,tracerFinished=false,ended=false,pooled=false,destroyPending=false,listed=false;
 };
 VehicleProjectileWorld::VehicleProjectileWorld(const VehicleWeaponCatalog& c,const Terrain& t,const ContactMaterials& m,ParticleRandom* r,ObjectIdentityRegistry* ids):identities(ids),catalog(c),terrain(t),materials(m),sharedRandom(r){}
 VehicleProjectileWorld::~VehicleProjectileWorld(){for(auto& e:entries){removeChildSpawners(*e);if(vehicles&&e->full)vehicles->remove(e->full->graph);}}
@@ -56,7 +61,7 @@ void VehicleProjectileWorld::childEffects(Entry& e,VehicleWeaponEvent::Kind kind
     const auto& children=e.definition->creationEffects;
     demand((e.identity&~(uint64_t(1)<<63))<(uint64_t(1)<<48)&&children.size()<4096,"Projectile effect identity exhausted");
     for(size_t n=0;n<children.size();++n){VehicleWeaponEvent v;v.kind=kind;
-        v.owner=projectileChildEffectOwner(e.identity,n);v.pooledChild=e.persistentChildEffects;
+        v.owner=projectileChildEffectOwner(e.identity,n);v.pooledChild=e.pooled&&!e.definition->pointPhysics;
         v.effect=kind==VehicleWeaponEvent::Kind::ProjectileStop?"":children[n].effect;
         auto parent=children[n].parentNode&&e.full?
             e.full->graph.nodes.at(children[n].parentNode)->object.worldTransform():pose(e);
@@ -67,19 +72,24 @@ void VehicleProjectileWorld::removeChildSpawners(Entry& e){
     if(!e.childSpawnersRegistered)return;
     childSpawnersRemoved(e.identity);e.childSpawnersRegistered=false;
 }
+// A non-colliding drop marker may own spawners even on a static root.
+// The live launcher and the AI rehearsal must use the same body rules.
+static bool fixedProjectileRoot(const VehicleProjectileDefinition& d){
+    const auto& body=d.model.nodes.front();
+    return body.properties.count("hasmobilephysics")&&body.scalar("hasmobilephysics")==0;
+}
+static bool fixedProjectileMarker(const VehicleProjectileDefinition& d){
+    return fixedProjectileRoot(d)&&!d.collisionPhysics&&(d.model.nodes.size()==1||!d.model.spawnChildren.empty());
+}
 VehicleProjectileWorld::Entry& VehicleProjectileWorld::create(const VehicleProjectileDefinition& d,const M4& world,bool pooled){
     demand(!d.model.nodes.empty(),"Projectile model lacks a root");
-    if(!d.model.spawnChildren.empty())demand(bool(childSpawnersCreated)&&bool(childSpawnersRemoved),
-        "Projectile ObjectSpawner lacks the shared live factory");
-    for(size_t i=1;i<d.model.nodes.size();++i)demand(d.model.nodes[i].soundScripts.empty()||
-        d.model.nodes[i].type=="engine"||d.model.nodes[i].type=="supplydepot",
-        "Projectile child sound transform is not connected");
     auto item=std::make_unique<Entry>();auto& e=*item;e.definition=&d;e.identity=nextIdentity++;
     e.pooled=pooled;e.ended=pooled;
+    e.fixedMarker=fixedProjectileMarker(d);
+    e.spawnerRoot=d.model.nodes.front().type=="objectspawner";
+    if(e.spawnerRoot)demand(e.fixedMarker&&!d.pointPhysics&&!pooled&&!d.model.spawnChildren.empty(),
+                            "A directly created ObjectSpawner must own a static anchor");
     if(d.pointPhysics&&d.model.nodes.size()==1){
-        const auto& body=d.model.nodes.front();
-        e.staticPoint=body.properties.count("hasmobilephysics")&&body.scalar("hasmobilephysics")==0&&
-            !d.collisionPhysics&&(!body.properties.count("hasresponsephysics")||body.scalar("hasresponsephysics")==0);
         e.pointRoot.world=world;e.pointRoot.flags=ObjectNode::rootFlag|ObjectNode::boundsDirty|(d.collisionPhysics?0x200:0);
         e.pointRoot.templateClass=0x9495;e.pointRoot.refreshGrid=[](ObjectNode&){};
         e.pointBody.position=world.columns[3].xyz;
@@ -93,6 +103,7 @@ VehicleProjectileWorld::Entry& VehicleProjectileWorld::create(const VehicleProje
         }
     }else{
         e.model=d.model.variantTrees?materializeVehicleVariants(d.model,componentOrdinal):d.model;
+        if(d.model.variantTrees&&!d.invisible)e.visualVariant=std::make_shared<const VehicleModel>(e.model);
         e.model.world=world;e.model.spawnPlacement.reset();
         // Vehicle contact registration consumes the resolved mass. Projectile
         // templates inherit mass1 when their script does not override it.
@@ -101,7 +112,7 @@ VehicleProjectileWorld::Entry& VehicleProjectileWorld::create(const VehicleProje
         if(d.pointPhysics)for(size_t i=1;i<e.full->graph.nodes.size();++i)
             demand(!e.full->graph.nodes[i]->hasResponse,"Point-root projectile child response component is not integrated");
         e.full->collisionGroups=d.collisionGroups;
-        e.full->graph.nodes.front()->object.templateClass=0x9495;
+        if(!e.spawnerRoot)e.full->graph.nodes.front()->object.templateClass=0x9495;
         e.full->sharedScenery=scenery;
         e.full->soldierContacts=[this,p=&e](size_t node,float seconds){if(vehicles)vehicles->gatherVehicle(*p->full,node,seconds);};
         e.full->collisionOverride=[this,p=&e](size_t node,const ObjectContact& c,uint64_t other){
@@ -116,14 +127,8 @@ VehicleProjectileWorld::Entry& VehicleProjectileWorld::create(const VehicleProje
     if(identities){e.registered.object=&root(e);identities->constructIdentity(e.registered);e.registry=identities;}
     root(e).flags|=1;
     if(e.full&&vehicles&&!d.pointPhysics)vehicles->add(e.full->graph,e.full.get());
-    if(!pooled&&!e.model.spawnChildren.empty()){
-        childSpawnersCreated(e.identity,e.model,*e.full);e.childSpawnersRegistered=true;
-    }
-    // Full-body effects retain their own update registration. Point bodies
-    // have no child graph while idle. Start their visual emitters on each
-    // activation and stop them on impact, timeout, reuse or pool release.
-    e.persistentChildEffects=pooled&&!d.pointPhysics&&!d.creationEffects.empty();
-    if(e.persistentChildEffects)childEffects(e,VehicleWeaponEvent::Kind::ProjectileStart);
+    // Allocation also constructs idle pool slots and AI probes. Neither is a
+    // shot. Start child emitters, sounds and spawners only on a live launch.
     entries.push_back(std::move(item));return e;
 }
 size_t VehicleProjectileWorld::prepareWeaponPool(uint64_t owner,const VehicleWeaponDefinition& weapon){
@@ -302,9 +307,8 @@ void VehicleProjectileWorld::destroyObjects(){
                 return old.entry==target.entry&&old.owner==target.owner;
             }),canceledMessages.end());
             if(auto* e=target.entry){
+                if(!e->depots.empty())activeDepots.erase(e->identity);
                 removeChildSpawners(*e);
-                if(e->stopAtDestruction)stopPresentation(*e);
-                if(e->persistentChildEffects)childEffects(*e,VehicleWeaponEvent::Kind::ProjectileStop);
                 if(e->full&&vehicles)vehicles->remove(e->full->graph);
                 entries.erase(std::remove_if(entries.begin(),entries.end(),[&](const auto& value){return value.get()==e;}),entries.end());
             }else item.callback();
@@ -315,12 +319,16 @@ uint64_t VehicleProjectileWorld::spawn(const VehicleProjectileDefinition& d,cons
     demand(!shot.realized,"Projectile shot was already realized synchronously");
     (void)ownerSoldier; // Compatibility argument; never retain a soldier life.
     demand(std::isfinite(timer)&&std::isfinite(float(timer)),"Invalid projectile activation timer");
-    demand(!d.sticky||(!d.pointPhysics&&d.model.componentBinding&&
-           d.model.componentBinding(d.name.c_str(),"","contactattachment")),
-           "Sticky projectile lifecycle requires its original attachment path");
+    demand(!d.sticky||(!d.pointPhysics&&d.onTimeEffect),
+           "Sticky projectile lifecycle requires a full body with a timer");
     if(d.onTimeEffect||d.explodeNearEnemyDistance>0)demand(bool(detonation),"Timed/proximity projectile lacks end-effect/blast dispatch");
     if(d.explodeNearEnemyDistance>0)demand(worldTime&&std::isfinite(*worldTime)&&std::isfinite(float(*worldTime)),"Proximity projectile lacks simulation world time");
     demand(sharedRandom||(d.lifetime.kind==ParticleDistribution::None&&!d.lifetime.signedValue),"Random projectile lifetime requires shared original RNG");
+    if(!d.model.spawnChildren.empty())demand(bool(childSpawnersCreated)&&bool(childSpawnersRemoved),
+        "Projectile ObjectSpawner lacks the shared live factory");
+    for(size_t i=1;i<d.model.nodes.size();++i)demand(d.model.nodes[i].soundScripts.empty()||
+        d.model.nodes[i].type=="engine"||d.model.nodes[i].type=="supplydepot",
+        "Projectile child sound transform is not connected");
     Entry* selected=nullptr;
     if(!d.networkableInfo.empty()){
         demand(weaponOwner.has_value(),"Networkable projectile activation requires its weapon pool");
@@ -328,10 +336,6 @@ uint64_t VehicleProjectileWorld::spawn(const VehicleProjectileDefinition& d,cons
         auto& pool=p->second;selected=pool.slots[pool.next];pool.next=(pool.next+1)%pool.slots.size();reset(*selected);
     }else {
         selected=&create(d,shot.world,false);
-        // Preserve the existing non-pooled effect launch contract. The new
-        // retained-pool branch above uses its pre-fireBarrel object pose/state.
-        if(selected->full){selected->full->body.linear.velocity=shot.velocity;selected->full->body.angular.velocity=d.pointPhysics?V3{0,0,0}:shot.angularVelocity;}
-        else selected->pointBody.velocity=shot.velocity;
     }
     auto& e=*selected;uint64_t identity=e.identity;
     e.modProfile=modProjectileProfile?modProjectileProfile(d.name):std::nullopt;
@@ -339,22 +343,17 @@ uint64_t VehicleProjectileWorld::spawn(const VehicleProjectileDefinition& d,cons
     const auto it=catalog.weapons.find(canonical(shot.weapon));
     e.firingWeapon=it==catalog.weapons.end()?nullptr:&it->second;
     e.damageTemplate=shot.damageTemplate.empty()&&e.firingWeapon?e.firingWeapon->authoredName:shot.damageTemplate;
-    // The retained point slot may still contain the last impact transform.
-    // Publish the launch pose to its per-shot child and sound from frame zero.
-    if(e.pooled&&!e.full&&!d.creationEffects.empty()){
-        e.pointRoot.world=shot.world;e.pointBody.velocity=shot.velocity;
-    }
-    const V3 launchVelocity=e.staticPoint?V3{}:shot.velocity;
-    if(e.staticPoint)e.pointBody.velocity=launchVelocity;
-    e.firingPlayer=firingPlayer;activate(e,launchVelocity,timer,worldTime.value_or(0));
-    // createProjectile activates before fireBarrel sets pose and speeds.
-    // These setters do not clear angular acceleration, contact state or Armor.
+    // A recycled body still has its last impact transform. Publish the new
+    // pose to the entire graph before sampling an emitter or a sound origin.
+    const V3 launchVelocity=e.fixedMarker?V3{}:shot.velocity;
+    e.firingPlayer=firingPlayer;
     e.launchPosition=shot.world.columns[3].xyz;
     root(e).world=shot.world;root(e).updatePoseFlags(0x00500020);
-    if(e.full){e.full->body.linear.position=e.launchPosition;e.full->body.linear.velocity=shot.velocity;
+    if(e.full){e.full->body.linear.position=e.launchPosition;e.full->body.linear.velocity=launchVelocity;
         e.full->body.linear.acceleration={0,0,0};e.full->body.angular.velocity=d.pointPhysics?V3{0,0,0}:shot.angularVelocity;}
     else{e.pointBody.position=e.launchPosition;e.pointBody.velocity=launchVelocity;e.pointBody.acceleration={0,0,0};}
-    if(e.pooled&&!e.model.spawnChildren.empty()&&!e.childSpawnersRegistered){
+    activate(e,launchVelocity,timer,worldTime.value_or(0));
+    if(!e.model.spawnChildren.empty()&&!e.childSpawnersRegistered){
         childSpawnersCreated(e.identity,e.model,*e.full);e.childSpawnersRegistered=true;
     }
     if(d.eagleWeapon){
@@ -369,21 +368,36 @@ uint64_t VehicleProjectileWorld::spawn(const VehicleProjectileDefinition& d,cons
             e.eagleBallistic=std::make_unique<ce::AirProjectile>(shot.world,shot.velocity,radius,bomb);
         }
     }
-    if(aiFired)aiFired(e.observation(root(e)));
+    if(aiFired&&!e.spawnerRoot)aiFired(e.observation(root(e)));
     return identity;
 }
-void VehicleProjectileWorld::activate(Entry& e,V3 effectVelocity,double timer,double worldTime){
+void VehicleProjectileWorld::activate(Entry& e,V3 effectVelocity,double timer,double worldTime,bool sampleOnly){
     const auto& d=*e.definition;const auto identity=e.identity;
+    ++e.activation;e.ageTicks=0;
     e.activationTimer=float(timer);e.activationWorldTime=float(worldTime);
     e.active=true;e.ended=false;root(e).flags&=~1u;
-    auto activationWorld=pose(e);
-    childEffects(e,e.persistentChildEffects?VehicleWeaponEvent::Kind::ProjectileMove:VehicleWeaponEvent::Kind::ProjectileStart);
-    // SoundObject::play precedes createStartEffect. Empty patch selection means
-    // all authored script patches, preserving SoundObject's play-all call.
-    if(soundEvent)for(const auto& script:d.model.nodes.front().soundScripts){GameplaySoundEvent s;
-        s.owner=identity;s.performance=script;s.position=activationWorld.columns[3].xyz;s.pose=activationWorld;soundEvent(s);}
-    if(event){VehicleWeaponEvent v;v.kind=VehicleWeaponEvent::Kind::ProjectileStart;v.owner=identity;
-        v.effect=d.startEffect;v.world=activationWorld;v.velocity=effectVelocity;event(v);}
+    // The fire template may create a normal ObjectSpawner directly. Its own
+    // delay and slot lifetime belong to the live spawner, so there is no
+    // projectile TTL, random draw, effect, damage dispatch or flight record.
+    if(e.spawnerRoot)return;
+    if(!sampleOnly){
+        // A deployed box has its own stock and update clock for this activation.
+        // Only live services are visited, regardless of projectile pool size.
+        if(e.full){
+            e.depots.clear();
+            for(size_t i=1;i<e.model.nodes.size();++i)if(const auto& d=e.model.nodes[i].supply)
+                e.depots.emplace_back(i,SupplyDepotState(*d,e.activationWorldTime));
+            if(!e.depots.empty())activeDepots[identity]=&e;
+        }
+        auto activationWorld=pose(e);
+        childEffects(e,VehicleWeaponEvent::Kind::ProjectileStart);
+        // SoundObject::play precedes createStartEffect. Empty patch selection means
+        // all authored script patches, preserving SoundObject's play-all call.
+        if(soundEvent)for(const auto& script:d.model.nodes.front().soundScripts){GameplaySoundEvent s;
+            s.owner=identity;s.performance=script;s.position=activationWorld.columns[3].xyz;s.pose=activationWorld;soundEvent(s);}
+        if(event){VehicleWeaponEvent v;v.kind=VehicleWeaponEvent::Kind::ProjectileStart;v.owner=identity;
+            v.effect=d.startEffect;v.world=activationWorld;v.velocity=effectVelocity;event(v);}
+    }
     // Activation samples the global ref2::Rand after synchronous sound/start
     // effects. It is separate from libc rand used by sound and animation.
     auto lifetime=(sharedRandom?*sharedRandom:constantRandom).sample(d.lifetime);
@@ -413,56 +427,65 @@ std::optional<VehicleProjectileWorld::AiInitialization> VehicleProjectileWorld::
         // Static, cosmetic submeshes (e.g. the ParallelWorld canopy) belong
         // to the full graph. Its normal geometry walk includes their offsets.
         const auto disabled=[&](const char* key){return !part.properties.count(key)||part.scalar(key)==0;};
-        const bool rigid=(part.type=="simpleobject"||part.type=="animatedbundle"||part.type=="rotationalbundle"||part.type=="bundle")&&disabled("hasmobilephysics")&&
-            disabled("hasresponsephysics")&&disabled("hascollisionphysics")&&
-            (part.mesh.empty()||catalog.meshes.count(part.mesh));
+        const bool shape=!part.mesh.empty()&&catalog.meshes.count(part.mesh);
+        // A deployable can carry static colliders. These share the parent's
+        // body and are bound by the regular full-body collision graph. Do not
+        // treat an independently mobile child as a passive attachment.
+        const bool passive=!d.pointPhysics&&shape&&disabled("hasmobilephysics")&&
+            (part.type=="bundle"||part.type=="simpleobject"||part.type=="obstacle");
+        const bool rigid=passive||((part.type=="simpleobject"||part.type=="animatedbundle"||
+            part.type=="rotationalbundle"||part.type=="bundle")&&disabled("hasmobilephysics")&&
+            disabled("hasresponsephysics")&&disabled("hascollisionphysics")&&(part.mesh.empty()||shape));
         // SupplyDepot is a passive service attached to the moving box. Its
         // interaction sound is not an unconditional projectile launch sound.
         const bool supply=part.type=="supplydepot"&&!d.pointPhysics&&disabled("hasmobilephysics");
-        const bool component=part.type=="wing"||part.type=="engine"||
+        // Full-body seeker springs use the same parent-relative contacts as
+        // other passive vehicles. Keep the actual collision mesh in the
+        // hierarchy so the pre-step bounds include all offsets.
+        const bool spring=part.type=="spring"&&!d.pointPhysics&&shape;
+        const bool spawnPoint=part.type=="spawnpoint"&&!d.pointPhysics&&disabled("hasmobilephysics")&&
+            disabled("hasresponsephysics")&&disabled("hascollisionphysics");
+        const bool component=part.type=="wing"||part.type=="engine"||spring||spawnPoint||
             (part.type=="floatingbundle"&&!d.pointPhysics)||spawner||rigid||supply;
         // The factory builds a parent-first tree. Each previous link has
         // passed the same geometry, sound and physics checks. In particular
         // a visual chain can contain more than one rotating bundle.
         const bool parentValid=part.parent>=0&&size_t(part.parent)<n;
-        const bool nested=parentValid&&part.parent>0&&(part.type=="wing"||rigid)&&
-            (d.model.nodes[part.parent].type=="rotationalbundle"||
-             d.model.nodes[part.parent].type=="animatedbundle"||d.model.nodes[part.parent].type=="bundle");
+        if(!parentValid)throw std::runtime_error("Invalid AI child parent "+d.name+"/"+part.name);
+        const auto& parent=d.model.nodes[part.parent].type;
+        const bool bundle=parent=="rotationalbundle"||parent=="animatedbundle"||parent=="bundle";
+        const bool nested=(bundle&&(part.type=="wing"||part.type=="engine"||rigid||spring||supply||spawnPoint))||
+            (!d.pointPhysics&&parent=="wing"&&part.type=="engine");
         // Only admit explicit extra nodes backed by the normal component
         // factory. The sample still creates and activates the full hierarchy.
-        const bool extension=d.model.componentBinding&&parentValid&&
+        const bool extension=d.model.componentBinding&&
             ((part.type=="spring"&&!d.pointPhysics&&part.parent==0&&catalog.meshes.count(part.mesh))||
              rigid||part.type=="wing")&&part.soundScripts.empty()&&
             d.model.componentBinding(d.name.c_str(),part.name.c_str(),part.type.c_str());
-        if(!extension&&((part.parent!=0&&!nested)||!component||(!part.mesh.empty()&&!rigid)||(!part.soundScripts.empty()&&part.type!="engine"&&!supply)))
+        if(!extension&&((part.parent!=0&&!nested)||!component||(!part.mesh.empty()&&!rigid&&!spring)||(!part.soundScripts.empty()&&part.type!="engine"&&!supply)))
             throw std::runtime_error("Unsupported AI child "+d.name+"/"+part.name+" ("+part.type+")");
     }
     if(!d.childEffects.empty()||!d.creationEffects.empty()){
-        // WeaponFireArm::init uses ordinary Projectile init/activate/destroy.
-        // Flat visual branches use the owned effect-event path and contribute
-        // their separately resolved initial radius to the AI sample below.
+        // AI queries read the visual bounds without emitting particles, playing
+        // audio or creating a live child on the map.
         if(!d.aiVisualChildRadius)throw std::runtime_error("AI projectile "+d.name+" visual child bounds/lifecycle are not admitted");
-        demand(bool(event),"AI projectile visual children require an effect event handler");
     }
     // ProjectileTemplate enables mobile physics by default (0x15cfbc).
     // An explicit static override would construct StaticPhysicsNode and use
     // its fixed mass getter, not this retained point/full mobile body.
-    const auto& properties=d.model.nodes.front().properties;
-    const bool fixed=properties.count("hasmobilephysics")&&d.model.nodes.front().scalar("hasmobilephysics")==0;
-    demand(!fixed||(d.pointPhysics&&d.model.nodes.size()==1&&!d.collisionPhysics&&
-        (!properties.count("hasresponsephysics")||d.model.nodes.front().scalar("hasresponsephysics")==0)),
+    demand(!fixedProjectileRoot(d)||fixedProjectileMarker(d),
         "AI static projectile needs a supported collision/response graph");
     demand(sharedRandom||(d.lifetime.kind==ParticleDistribution::None&&!d.lifetime.signedValue),"AI projectile initialization requires shared original TTL RNG");
-    auto& e=create(d,matrix_identity_float4x4,false);activate(e,{0,0,0},timer,worldTime);
+    auto& e=create(d,matrix_identity_float4x4,false);activate(e,{0,0,0},timer,worldTime,true);
     auto& object=root(e);object.updateFlags(ObjectNode::boundsDirty);
     AiInitialization out;out.identity=e.identity;
-    out.mass=e.staticPoint?originalAiStaticPhysicsNode().mass():e.full?e.full->parameters.mass:d.mass;
+    out.mass=e.fixedMarker?originalAiStaticPhysicsNode().mass():e.full?e.full->parameters.mass:d.mass;
     CollisionTraversalContext context;out.boundingRadius=object.boundingRadius(context);
     if(d.aiVisualChildRadius)out.boundingRadius=std::max(out.boundingRadius,*d.aiVisualChildRadius);
     out.drag=d.drag;out.gravityModifier=d.gravityModifier;out.material=d.material;
     // Projectile::destroy0x15b9c0 -> BObject::destroy0x7fc264 disables and
     // queues, rather than resetProjectile's immediate SoundObject::stop.
-    e.listed=false;e.ended=true;e.active=false;e.destroyPending=true;e.stopAtDestruction=true;
+    e.listed=false;e.ended=true;e.active=false;e.destroyPending=true;
     object.flags|=1;object.destroyed=true;cancelMessages({&e,0});pendingDestruction.push_back({{&e,0},{}});
     return out;
 }
@@ -476,11 +499,12 @@ void VehicleProjectileWorld::detonate(Entry& e){
 void VehicleProjectileWorld::reset(Entry& e){
     if(!e.active)return;
     e.listed=false; // resetProjectile0x15bb9c precedes disabled flags/sound.
-    stopPresentation(e);
+    if(!e.spawnerRoot)stopPresentation(e);
     e.attached.reset();
     if(e.pooled)removeChildSpawners(e);
+    if(!e.depots.empty()){activeDepots.erase(e.identity);e.depots.clear();}
     e.active=false;e.ended=true;root(e).flags|=1;
-    if(aiTimeout)aiTimeout(e.observation(root(e)));
+    if(aiTimeout&&!e.spawnerRoot)aiTimeout(e.observation(root(e)));
     if(e.pooled)cancelMessages({&e,0});
     else messages.erase(std::remove_if(messages.begin(),messages.end(),[&](const auto& m){return m.entry==&e;}),messages.end());
     // Projectile reset/destroy removes damageType3 from Game's scout list;
@@ -500,8 +524,7 @@ void VehicleProjectileWorld::stopPresentation(Entry& e){
     if(soundEvent)for(const auto& script:e.definition->model.nodes.front().soundScripts){GameplaySoundEvent s;
         s.owner=e.identity;s.performance=script;s.position=world.columns[3].xyz;s.pose=world;s.stop=true;soundEvent(s);}
     if(event){VehicleWeaponEvent v;v.kind=VehicleWeaponEvent::Kind::ProjectileStop;v.owner=e.identity;v.world=world;v.velocity=velocity(e);event(v);}
-    if(!e.persistentChildEffects)childEffects(e,VehicleWeaponEvent::Kind::ProjectileStop);
-    e.stopAtDestruction=false;
+    childEffects(e,VehicleWeaponEvent::Kind::ProjectileStop);
 }
 std::optional<int> VehicleProjectileWorld::endEffectMaterial(uint64_t id){
     for(auto& e:entries)if(e->identity==id){
@@ -531,7 +554,7 @@ bool VehicleProjectileWorld::collision(Entry& e,const PointProjectileHit& raw,Ve
         if(notify&&impact)impact(e.identity,*e.definition,e.launchPosition,root(e),hit,target,targetNode,objectHit);
         if(notify&&ownArmor)ownArmor->collisions.add(hit.target);
     }
-    if(e.definition->sticky&&e.full&&action.notify&&!action.reset){
+    if(e.definition->sticky&&e.full&&objectHit&&action.notify&&!action.reset){
         auto transform=pose(e);
         if(target&&target!=e.full.get()&&raw.target){
             const auto parent=target->graph.nodes.at(targetNode)->object.worldTransform();
@@ -596,7 +619,7 @@ void VehicleProjectileWorld::updateNormal(float seconds,double timer,std::option
     demand(seconds==1.f/30&&std::isfinite(timer),"Projectile world requires original 30 Hz normal update");
     // ObjectManager ordinary object iteration precedes its message clock.
     std::optional<std::vector<ModRunningEngine>> engines;
-    for(auto& p:entries)if(p->active&&!p->ended){auto& e=*p;
+    for(auto& p:entries)if(p->active&&!p->ended&&!p->spawnerRoot){auto& e=*p;
         // Projectile::handleUpdate does not call SimpleObject::handleUpdate
         // (the latter owns Armor::update via vtable+90). In particular, do not
         // age this object's collision ring as if it were an ordinary vehicle.
@@ -660,7 +683,7 @@ void VehicleProjectileWorld::integrate(){
     eagleTickFraction%=75;
     // Physics managers insert newly registered objects at the head.
     for(auto p=entries.rbegin();p!=entries.rend();++p)if((*p)->active){auto& e=**p;
-        if(e.staticPoint)continue;
+        if(e.fixedMarker)continue;
         if(e.attached){
             if(e.attached->handle&&vehicles){
                 if(auto target=vehicles->resolve(e.attached->handle)){
@@ -717,7 +740,7 @@ void VehicleProjectileWorld::gatherPoints(){
     }
 }
 void VehicleProjectileWorld::gatherBodies(){
-    for(auto& e:entries)if(e->active&&!e->attached&&e->full&&!e->definition->pointPhysics){if(scenery)scenery->beginVehicle();if(vehicles)vehicles->beginVehicle(*e->full);e->full->gatherWorld();}
+    for(auto& e:entries)if(e->active&&!e->spawnerRoot&&!e->attached&&e->full&&!e->definition->pointPhysics){if(scenery)scenery->beginVehicle();if(vehicles)vehicles->beginVehicle(*e->full);e->full->gatherWorld();}
 }
 std::vector<VehicleDynamics*> VehicleProjectileWorld::activeResponseBodies()const{
     std::vector<VehicleDynamics*> out;for(const auto& e:entries)
@@ -731,11 +754,11 @@ void VehicleProjectileWorld::solvePoints(){
             collision(e,*hit,target,node,hit->target!=0);}
     }
 }
-void VehicleProjectileWorld::solveBodies(){for(auto& e:entries)if(e->active&&!e->attached&&e->full&&!e->definition->pointPhysics)e->full->solveWorld();}
+void VehicleProjectileWorld::solveBodies(){for(auto& e:entries)if(e->active&&!e->spawnerRoot&&!e->attached&&e->full&&!e->definition->pointPhysics)e->full->solveWorld();}
 void VehicleProjectileWorld::gatherWorld(){gatherPoints();gatherBodies();}
 void VehicleProjectileWorld::solveWorld(){solvePoints();solveBodies();}
 void VehicleProjectileWorld::finishFrame(){
-    for(auto& p:entries)if(p->active){auto& e=*p;if(e.full)e.full->finishFrame();
+    for(auto& p:entries)if(p->active&&!p->spawnerRoot){auto& e=*p;++e.ageTicks;if(e.full)e.full->finishFrame();
         if(event){VehicleWeaponEvent v;v.kind=VehicleWeaponEvent::Kind::ProjectileMove;v.owner=e.identity;v.world=pose(e);v.velocity=velocity(e);event(v);}
         childEffects(e,VehicleWeaponEvent::Kind::ProjectileMove);}
     for(auto& e:entries)if(!e->active&&!e->pooled&&!e->destroyPending){
@@ -743,11 +766,46 @@ void VehicleProjectileWorld::finishFrame(){
     }
     entries.erase(std::remove_if(entries.begin(),entries.end(),[](const auto& e){return !e->active&&!e->pooled&&!e->destroyPending;}),entries.end());
 }
-void VehicleProjectileWorld::clear(){for(auto& e:entries){removeChildSpawners(*e);if(e->stopAtDestruction)stopPresentation(*e);reset(*e);if(e->persistentChildEffects)childEffects(*e,VehicleWeaponEvent::Kind::ProjectileStop);if(vehicles&&e->full)vehicles->remove(e->full->graph);}messages.clear();canceledMessages.clear();pendingDestruction.clear();pools.clear();entries.clear();scoutCameras_.clear();}
+void VehicleProjectileWorld::clear(){activeDepots.clear();for(auto& e:entries){removeChildSpawners(*e);reset(*e);if(vehicles&&e->full)vehicles->remove(e->full->graph);}messages.clear();canceledMessages.clear();pendingDestruction.clear();pools.clear();entries.clear();scoutCameras_.clear();}
 size_t VehicleProjectileWorld::activeCount()const{return size_t(std::count_if(entries.begin(),entries.end(),[](const auto& e){return e->active;}));}
+void VehicleProjectileWorld::visitSupplies(const std::function<void(SupplyDepotState&,ObjectNode&,bool)>& visit)const{
+    for(const auto& [id,entry]:activeDepots){
+        if(!entry->active||entry->ended||!entry->full)continue;
+        for(auto& [i,state]:entry->depots){
+            auto& object=entry->full->graph.nodes.at(i)->object;
+            auto* armor=entry->full->armorFor(i);
+            visit(state,object,object.destroyed||(armor&&armor->destroyed));
+        }
+    }
+}
 std::vector<VehicleProjectileVisual> VehicleProjectileWorld::visuals(bool inFlightOnly)const{
     std::vector<VehicleProjectileVisual> out;
-    for(auto& e:entries)if(e->active&&(inFlightOnly?!e->ended:!e->definition->invisible))out.push_back({e->identity,e->definition->name,pose(*e),e->scale});
+    for(auto& e:entries)if(e->active&&(inFlightOnly?(!e->ended&&!e->spawnerRoot):!e->definition->invisible)){
+        out.push_back({e->identity,e->definition->name,pose(*e),e->scale,e->activation,e->ageTicks});
+        auto& visual=out.back();
+        visual.variant=e->visualVariant;
+        if(inFlightOnly||!e->full||e->model.nodes.size()<2)continue;
+        // Rigid children already have exact, precomposed local matrices.
+        // Check the live links, so an arbitrary new component can animate
+        // without being added to a renderer-side list of supported types.
+        const auto& nodes=e->full->graph.nodes;
+        bool changed=false;
+        for(size_t i=1;i<nodes.size();++i){
+            const auto& object=nodes[i]->object;
+            const auto& source=e->model.nodes[i];
+            if((object.flags&ObjectNode::absoluteMode)||source.parent<0||
+               object.parent!=&nodes[size_t(source.parent)]->object||
+               std::memcmp(&object.relative,&source.relative,sizeof(M4))!=0){
+                changed=true;
+                break;
+            }
+        }
+        if(!changed)continue;
+        const auto inverse=originalRigidInverse(visual.world);
+        visual.childModels.reserve(e->model.nodes.size()-1);
+        for(size_t i=1;i<e->model.nodes.size();++i)
+            visual.childModels.push_back(originalMatrixMultiply(e->full->graph.nodes[i]->object.worldTransform(),inverse));
+    }
     return out;
 }
 std::vector<VehicleProjectileWorld::EngineSound> VehicleProjectileWorld::engineSounds()const{

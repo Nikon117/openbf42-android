@@ -12,10 +12,15 @@ void originalAiInitializeFireArm(AiWeaponTemplate& definition,VehicleWeaponState
         demand(bool(projectile),"AI weapon requires actual projectile initialization provider");
         const auto sample=projectile(firearm.definition());float drag=0,gravity=0;int material=-1;
         if(sample){
-            demand(std::isfinite(sample->mass)&&sample->mass!=0,"AI projectile mass is unavailable");
-            const float squared=sample->boundingRadius*sample->boundingRadius;
-            const float area=0x1.921fb6p+1f*squared;
-            const float numerator=sample->drag*area;drag=numerator/sample->mass;
+            // originalPointPhysicsStep does not evaluate drag for a zero
+            // coefficient. Instantaneous marker rounds can also have zero mass.
+            demand(std::isfinite(sample->mass)&&(sample->mass>0||(sample->mass==0&&sample->drag==0)),
+                   "AI projectile mass is unavailable");
+            if(sample->drag!=0){
+                const float squared=sample->boundingRadius*sample->boundingRadius;
+                const float area=0x1.921fb6p+1f*squared;
+                const float numerator=sample->drag*area;drag=numerator/sample->mass;
+            }
             gravity=sample->gravityModifier;material=sample->material;
         }
         const int ammo=firearm.totalAmmo();

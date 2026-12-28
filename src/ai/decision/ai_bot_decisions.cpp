@@ -5,6 +5,7 @@
 #include "ai_infantry_fire.hpp"
 #include <cmath>
 #include <cctype>
+#include <string_view>
 namespace bf {namespace {
 template<class F,class... A> auto call(const F& f,A&&... a)->decltype(f(std::forward<A>(a)...)){
     demand(bool(f),"Original decision consumer requires its actual provider");return f(std::forward<A>(a)...);
@@ -12,6 +13,18 @@ template<class F,class... A> auto call(const F& f,A&&... a)->decltype(f(std::for
 std::string lower(std::string s){for(char& c:s)c=char(std::tolower(static_cast<unsigned char>(c)));return s;}
 int number(const std::string& s){size_t n=0;long v=std::stol(s,&n);demand(n==s.size()&&v>=INT32_MIN&&v<=INT32_MAX,"Invalid behavior integer");return int(v);}
 float scalar(const std::string& s){size_t n=0;float v=std::stof(s,&n);demand(n==s.size()&&std::isfinite(v),"Invalid finite behavior scalar");return v;}
+// Win32 0x727fac..0x728830 registers the urgency factories by exact name.
+// 0x727940 looks up this table before constructing a behaviour. Plan names
+// are resolved separately (some factories accept an unrelated plan).
+bool originalUrgencyFactory(std::string_view name){
+    static constexpr std::string_view factories[]={
+        "BBAvoid","BBMoveTo","BBMoveToFixed","BBMedicAssist","BBIdle","BBScout",
+        "BBFire","BBFire3d","BBFireInfantery","BBFireUnarmed","BBFireLargeBore",
+        "BBFireGuided","BBFireDriver","BBRoam","BBTakeCover","BBTakeCoverInfantry",
+        "BBTakeCover3d","BBBailOut","BBChange","BBChangeLandingCraft","BBChangeTeleport"};
+    for(auto factory:factories)if(factory==name)return true;
+    return false;
+}
 class Idle final:public AiDecisionBehavior {
     bool initiated_=false;AiIdleBehaviorServices services_;
     bool initiated()const override{return initiated_;}
@@ -103,12 +116,16 @@ AiStartupCommandResult AiBehaviorRegistry::dispatch(const AiStartupCommand& c){
             demand(a.size()==8,"setVehicleBehaviour arguments");const int v=call(vehicle_,a[0]),b=behavior(a[1]);auto m=modifiers_.find(a[7]);
             if(v==-1||m==modifiers_.end())return ok();demand(b>=0,"Unknown original behavior name");auto curve=curves_.find(a[6]);
             demand(curve!=curves_.end(),"Original behavior urgency curve missing");
+            // 0x72a3d0 publishes only successful constructions. A failed
+            // override must leave any previous row and its bot storage intact.
+            if(!originalUrgencyFactory(a[2]))throw OriginalConsoleError("Unknown AI behaviour factory: "+a[2]);
             AiBehaviorDeclaration declaration{uint8_t(b),uint8_t(number(a[4])),uint32_t(number(a[5])),a[1],a[2],a[3],curve->second,m->second,c.source};
             if(constructed_)constructed_(v,declaration); // original factory before settings table publication
             vehicles_[v][b]=std::move(declaration);return ok();
         }
         return {};
-    }catch(const std::exception& e){return {AiStartupCommandStatus::Rejected,e.what()};}
+    }catch(const OriginalConsoleError&){throw;}
+    catch(const std::exception& e){return {AiStartupCommandStatus::Rejected,e.what()};}
 }
 AiDecisionBehavior::AiDecisionBehavior(AiBehaviorDeclaration d):definition(std::move(d)){
     demand(definition.curve&&definition.inhibitors,"Original behavior lacks curve/inhibitors");

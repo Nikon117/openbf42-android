@@ -24,18 +24,21 @@ WeaponSelectionInput WeaponSelection::process(WeaponSelectionInput input) {
     // Setup checks NextItem before PrevItem; simultaneous triggers perform both.
     auto browse=[&](bool next) {
         if(!enabled)return;
-        if(!visible){visible=true;directSelection=false;elapsed=0;timeout=3;}
-        elapsed=0;
+        // A direct equip briefly displays the icon strip too. Next/Previous
+        // must start browsing immediately, even while that hint is visible.
+        if(!visible||directSelection)selected=current;
+        visible=true;directSelection=false;timeout=3;elapsed=0;
         selected=next?(selected+1<count+1?selected+1:1):(selected-1>0?selected-1:count);
     };
     if(input.next)browse(true);
     if(input.previous)browse(false);
     // Setup0x5d3a08..3b60: either fire channel confirms a browsing menu and is
-    // consumed. Only1..6 map to selection bits; unsupported slots are not skipped.
+    // consumed. Local input carries the actual slot number, so all eight
+    // slots supported by SoldierInventory::selectNumbered are addressable.
     if((input.fire||input.alternate)&&visible&&!directSelection) {
         input.fire=input.alternate=false;
         if(selected==current)stopSelecting();
-        else if(selected>=1&&selected<=6)input.number=input.number?std::min(input.number,selected):selected;
+        else if(selected>=1&&selected<=8&&selected<=count)input.number=input.number?std::min(input.number,selected):selected;
     }
     return input;
 }

@@ -107,9 +107,10 @@ struct VehicleExit {
     V3 position,rotation;
     bool restricted;
     float speedModifier=1; // Normal Use exit only, after resetPhysics.
+    std::optional<V3> alternatePosition;
     static VehicleExit load(const VehicleNode&);
     // Original probe starts at owner origin and adds .5 to local exit Y.
-    // If blocked, mirror X; the alternate retains that .5 on actual exit.
+    // Prefer the authored alternative. Otherwise retain the mirrored probe.
     std::optional<M4> resolve(M4 owner,const std::function<bool(V3,V3)>& blocked) const;
 };
 // BFfindEntryPoint's admitted nearby-candidate branch: centimetre-truncated

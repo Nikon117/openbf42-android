@@ -86,7 +86,8 @@ bool originalServerSpawnBot(SoldierPlayerOwner& owner,const SoldierSpawnCatalog&
     const auto chosen=services.rotation?services.rotation->point(eligible,start):
         std::optional<size_t>(eligible[start%eligible.size()]);
     if(!chosen)return false; // The marker was just used. Keep the request for the next tick.
-    const auto index=*chosen;const auto& point=catalog.points.at(index);
+    // Equipping the new actor may register further points and grow the catalog.
+    const auto index=*chosen;const auto point=catalog.points.at(index);
     if(conquest)for(size_t n=0;n<conquest->catalog().points.size();++n){
         if(conquest->catalog().points[n].spawnGroup==player.requestedGroup&&
             conquest->points().at(n).team!=player.team)return clearRequest();

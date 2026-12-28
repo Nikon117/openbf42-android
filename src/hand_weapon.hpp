@@ -32,7 +32,12 @@ public:
 struct HandWeaponDefinition {
     std::string name,source,skeleton,mainBone;
     std::map<std::string,std::string> properties;
-    struct ChildVariant {std::string key,base;unsigned count=0;};
+    struct ChildVariant {
+        std::string key,base;
+        unsigned count=0;
+        // A nested draw only takes place when its containing template won.
+        std::string parentKey,parentChoice;
+    };
     std::vector<ChildVariant> childVariants; // Ordered Bundle construction, not preload.
     int itemIndex=-1,linkedItem=-1;
     std::optional<int> startingLooseRounds;

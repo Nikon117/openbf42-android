@@ -8,8 +8,8 @@ struct GameModInitSource {
     std::string path,bytes;
     bool included=false;
 };
-struct GameModDescriptor {
-    std::string id,displayName,version,url,description,icon;
+struct GameModDescriptor : CustomGameProperties {
+    std::string id,icon;
     std::string introMovie="Movies/intro.bik";
     std::filesystem::path directory;
     std::vector<std::string> modPaths;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "vehicle_model.hpp"
+#include "standard_mesh_material.hpp"
 #include "engine_uniform.hpp"
 #include "dds.hpp"
 #include <array>
@@ -42,19 +43,28 @@ struct ParticleSprite {
     bool destinationAlpha=false; // Destination DestAlpha; otherwise InvSourceAlpha unless additive.
     // Optional source of a continuous, velocity-inheriting luminous stream.
     uint64_t streamOwner=0;
+    enum class SourceBlend {Alpha,One,Color};
+    SourceBlend sourceBlend=SourceBlend::Alpha;
+    float alphaTestRef=0;
 };
 struct ParticleMeshVisual {
     std::string mesh;M4 world=matrix_identity_float4x4;V3 scale={1,1,1};uint8_t alpha=255;
     float firstPersonFov=-1;
+    V3 ambient={0,0,0};
+    // World-space displacement from the effect root for attached viewmodel meshes.
+    std::optional<V3> attachmentOffset;
 };
-struct ParticleMeshMaterial {
-    bool additive=false;float alphaTestRef=0;
-};
+using ParticleMeshMaterial=StandardMeshBlend;
 std::array<V2,4> originalParticleUV(unsigned animationFrames,float frame);
 // Emitter::handleUpdate chooses a visibility flag using its inherited
 // first-person FOV. Vehicle muzzle emitters retain constructor value -1.
 bool originalEmitterVisible(float firstPersonFov,bool showInFirstPerson,bool showInThirdPerson);
-struct ParticleEffectPlacement {std::string effect;M4 relative=matrix_identity_float4x4;size_t parentNode=0;};
+struct ParticleEffectPlacement {
+    std::string effect;
+    M4 relative=matrix_identity_float4x4;
+    size_t parentNode=0;
+    bool engineControlled=false;
+};
 struct ArmorParticleSelection {std::optional<int> key;std::vector<ParticleEffectPlacement> effects;};
 struct ParticleDefinitions;
 class EmittedObjectWorld;
@@ -72,7 +82,7 @@ public:
     ArmorParticleSelection select(const VehicleNode&,float hp,int material=-1,bool water=false) const;
     // Authored direct underwater and Spring EffectBundle children. Spring
     // effects start/stop through the original contact-material messages.
-    std::vector<ParticleEffectPlacement> attached(const VehicleNode&) const;
+    const std::vector<ParticleEffectPlacement>& attached(const VehicleNode&) const;
     const std::vector<int>& workOnMaterials(const std::string& effect) const;
     bool startsAtCreation(const std::string& effect) const;
     size_t emitterDefinitions() const;
@@ -93,7 +103,11 @@ public:
     ParticleScene& operator=(ParticleScene&&) noexcept;
     // Report the first error per visual source, without stopping siblings.
     void onVisualError(std::function<void(const std::string&,const std::string&)>);
-    void start(uint64_t owner,const std::string& effect,M4 pose,V3 parentVelocity={0,0,0},float damageFraction=0);
+    void start(uint64_t owner,const std::string& effect,M4 pose,V3 parentVelocity={0,0,0},float damageFraction=0,unsigned team=0);
+    // Scenery has fixed transforms and independent emitter visibility.
+    // Bind once for each scene and update the eye once per simulation step.
+    void startScenery(const Scene&);
+    void setView(const M4& camera);
     // The original remote emitter has already sampled its probability, delay and life.
     void startSampledEmitter(uint64_t owner,const std::string& emitter,const M4& pose,V3 previous,float delay,float lifetime,bool visible);
     void move(uint64_t owner,M4 pose,V3 parentVelocity={0,0,0},float damageFraction=0);
@@ -114,6 +128,9 @@ public:
     void setWaterLevel(float);
     void setWaterSurface(std::function<float(V3)>);
     void stop(uint64_t owner); // Stop emitters; detached particles finish their own lifetime.
+    // Owner left the world. Unbounded loops end, finite effects run to their
+    // authored limits at the last pose, independently of future slot reuse.
+    void releaseOwner(uint64_t owner);
     // Called once per original simulation step, after Armor effect selection.
     // Emitter inherited velocity uses original gravity; particle gravity is -9.82.
     void update(float seconds,float worldGravity,V3 wind={0,0,0});

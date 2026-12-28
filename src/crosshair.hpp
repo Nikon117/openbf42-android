@@ -38,11 +38,14 @@ struct CrosshairProfile {
     std::array<float,4> rectangle{},centerRectangle{};
     std::array<float,4> iconRectangle{};
     std::string defaultIcon;
-    float thickness=0,outlineThickness=0,colorDivisor=0;
+    float thickness=0,outlineThickness=0;
+    // The reticle and the hit effect can use different DivData expressions
+    // over the same unscaled menu values.
+    std::array<float,3> colorValues{};
     std::array<float,4> rgba{};
     float idleRadius=0,idleDeviation=0;
     float radiusMultiplier=0,sizeMultiplier=0;
-    bool centerPoint=false,hitIndication=false;
+    bool centerPoint=false,hitIndication=false,tintMountedIcon=true;
     // Supported retail menu subset only. No fabricated fallback for other layouts.
     static CrosshairProfile fromAssets(const Bytes& menu,const std::string& menuInit,
         const std::string& rifle,const std::string& generalOptions,const std::string& serverSettings);

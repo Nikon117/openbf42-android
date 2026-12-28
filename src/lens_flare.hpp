@@ -18,6 +18,7 @@ struct LensFlareDefinition {
     float scaleDistance=15;
     bool isSun=false; // Set on the template when Sky resolves its named sun.
     std::vector<LensFlarePart> parts;
+    simd::float2 occlusionSize={0,0};
 };
 struct LensFlareInstance {
     std::shared_ptr<LensFlareDefinition> definition;
@@ -43,5 +44,6 @@ AiStartupCommandResult applyLensFlareProperty(LensFlareDefinition&,const AiStart
     const std::function<std::string(const std::string&)>& loadTexture);
 using SkyCommandObserver=std::function<void(const AiStartupCommand&,const LensFlareDefinition*)>;
 LensFlareScene readLensFlareScene(const AiStartupConsole::Reader&,const std::string& entry,
-    const std::function<std::string(const std::string&)>& loadTexture,const SkyCommandObserver& observe={});
+    const std::function<std::string(const std::string&)>& loadTexture,const SkyCommandObserver& observe={},
+    const LevelScriptContext& context={});
 }

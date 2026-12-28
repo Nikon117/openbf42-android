@@ -3,9 +3,11 @@
 #include "ce_wheel_settings.hpp"
 #include "scene.hpp"
 #include "object_spawner.hpp"
+#include "conquest.hpp"
 #include <memory>
 #include <set>
 namespace bf {
+struct LensFlareDefinition;
 // Optional, per-catalogue component bindings supplied by the active host.
 // An ordinary world has neither an extension nor extra preload roots.
 using VehicleComponentBinding=bool (*)(const char* owner,const char* child,const char* type);
@@ -13,8 +15,9 @@ struct VehicleLoadBindings {
     VehicleComponentBinding accepts=nullptr;
     std::vector<std::string> preloads;
     std::vector<Placement> liveStructures;
+    // Already assembled scenery. Its child matrices include every ancestor.
+    const Scene* staticScene=nullptr;
 };
-struct ConquestCatalog;
 struct VehicleVariantTrees;
 // AnimatedBundleTemplate::addSkeletonIK is inherited by FireArms; plain
 // AnimatedBundle children also use it (including passenger hand anchors).
@@ -145,6 +148,7 @@ struct VehicleVariantTrees {
     // Indexed by the first actual child selection. It bounds all possible
     // outcomes because the original shares a single increment-and-wrap ordinal.
     std::vector<Outcome> outcomes;
+    bool variantSpawners=false;
 };
 VehicleModel materializeVehicleVariants(const VehicleModel&,unsigned& constructionOrdinal);
 // Native lookup index of a finalized model's immutable hierarchy. Rebuild when
@@ -175,10 +179,33 @@ struct VehicleModels {
     // physical graph. File-level rescans lose includes and level overrides.
     struct EffectBindings {
         struct Damage {int threshold;std::string name;V3 position;};
+        // These declarations have already passed the round's include, mode,
+        // active-template and duplicate-name rules. Both presentation paths
+        // must use this same object graph, regardless of script filenames.
+        struct Definition {
+            std::string type;
+            std::map<std::string,std::string> properties;
+            std::vector<Placement> children;
+            std::vector<std::string> soundScripts;
+            std::vector<int> materials;
+        };
+        struct Geometry {std::string type,file;V3 scale;};
+        std::map<std::string,Definition> definitions;
+        // Keep indexed fields and init order. A map of last writes loses
+        // earlier parts when the same property is set on several elements.
+        std::map<std::string,std::shared_ptr<LensFlareDefinition>> flares;
+        std::map<std::string,Geometry> geometries;
         std::map<std::string,std::vector<Damage>> damage;
+        // Armor may create gameplay objects at a damage threshold. Keep
+        // the complete threshold set, including visual-only and empty stages.
+        using Stages=std::map<int,std::vector<Damage>>;
+        std::map<std::string,Stages> actions,soldierDamage;
+        std::set<std::string> actionTemplates;
         std::map<std::string,std::vector<Placement>> attached;
     };
     std::shared_ptr<const EffectBindings> effectBindings;
+    std::map<std::string,std::shared_ptr<const VehicleSpawnerPlacement>> damageSpawners;
+    std::map<std::string,VehicleNode> damageDepots;
     struct LevelSpawns {
         struct Point {
             Placement pose;
@@ -186,8 +213,13 @@ struct VehicleModels {
         };
         std::string groups;
         std::vector<Point> soldiers,controls;
+        std::vector<CaptureFlagDefinition> bases;
+        // Mode-created templates can be children of shared scenery (e.g.
+        // building-mounted kit spawners). Preserve the actual selected branch.
+        SceneAiHierarchies hierarchy;
     };
     std::shared_ptr<const LevelSpawns> levelSpawns;
+    std::shared_ptr<const LevelSoldierRoster> roster;
     // Placed ObjectSpawner instances with no resolved template for the team.
     // Their poses and alternate templates survive later control-point changes.
     std::vector<std::shared_ptr<const VehicleSpawnerPlacement>> unspawnedPlacements;
@@ -206,7 +238,7 @@ struct VehicleModels {
     // Reachable FireArms targets whose actual class is PlayerControlObject.
     // Built by the same vehicle graph factory, without spawning an instance.
     std::map<std::string,VehicleModel> weaponTargets;
-    // Flat destroyed templates from the already loaded ordered catalogue; geometry
+    // Destroyed template graphs from the already loaded ordered catalogue; geometry
     // stays lazy until an authored Emitter references it. No additional CON scan.
     std::map<std::string,VehicleModel> emittedObjects;
     std::map<std::string,std::string> emittedObjectIssues;
@@ -214,6 +246,9 @@ struct VehicleModels {
         VehicleModel model; // Pole and authored child hierarchy at identity.
         // ControlPoint::setTeamGeometry replaces only its FIRST child.
         std::map<int,VehicleNode> teamGeometry;
+        // AreaObject children are attached to the placed flag. Preserve the
+        // order of repeated line setters alongside the stable node index.
+        std::map<size_t,decltype(SceneObject::areaCommands)> areas;
     };
     std::map<std::string,ControlPointRender> controlPoints;
     // Initial Conquest placements including carrier/destroyer child spawners.
@@ -235,7 +270,8 @@ struct VehicleModels {
                               const VehicleLoadBindings& bindings={});
 };
 // Shared retail StandardMesh/RS loading for dynamically created object trees.
-Mesh loadVehicleMesh(Vfs&,const std::string& path,bool partial=false);
+struct StandardMeshBlend;
+Mesh loadVehicleMesh(Vfs&,const std::string& path,bool partial=false,std::vector<StandardMeshBlend>* blends=nullptr);
 // Literal ShaderManager color setters, including original Color32 quantization.
 V3 defaultShaderSolidColor(const std::string& script);
 }

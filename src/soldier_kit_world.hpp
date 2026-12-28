@@ -15,7 +15,8 @@ struct SoldierKitWorldGeometry {
     // Bounded authored geometry projection; original CON execution is separate.
     static std::shared_ptr<const SoldierKitWorldGeometry> load(Vfs&,const std::string& source,
         const std::map<std::string,std::string>& properties,
-        std::shared_ptr<const SoldierKitGeometryCatalog> declarations={});
+        std::shared_ptr<const SoldierKitGeometryCatalog> declarations={},
+        std::vector<std::string>* warnings=nullptr);
 };
 struct KitDropSurface {
     simd::float3 point={0,0,0},normal={0,1,0};

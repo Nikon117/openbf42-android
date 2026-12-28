@@ -139,24 +139,23 @@ VehicleRadarInput vehicleRadarInput(JeepLiveWorld& world) {
     demand(controlIdentity!=world.vehicleIdentities.end(),"Radar control object lacks its ObjectManager identity");
     out.controlledId=controlIdentity->second.id;
     auto* sensor=vehicleSeatSonar(control,graph.context);if(!sensor)return out;
-    std::map<const ObjectNode*,uint32_t> identities;
-    for(const auto& [id,object]:world.objectIdentities->allRegisteredObjects()) {
-        if(object->parent&&object!=&control)continue;
-        identities.emplace(object,id);
-    }
     auto settings=VehicleSonar::load(graph.model.nodes.at(graph.index(*sensor)));
     auto position=sensor->worldPosition();
     auto accept=[&](ObjectNode& target,bool ownArmor) {
-        if(target.parent||&target==&control||!settings.sense(position,target.worldPosition(),ownArmor))return;
-        auto found=identities.find(&target);
-        demand(found!=identities.end(),"Radar candidate lacks its ObjectManager identity");
-        out.sensed.push_back({found->second,target.worldPosition()});
+        if(target.parent||&target==&control||target.destroyed||(target.flags&1)||!ownArmor)return;
+        const auto point=target.worldPosition();
+        if(!settings.sense(position,point,ownArmor))return;
+        // The grid may still hold a root until its next refresh. Only publish
+        // contacts the map can resolve through the live world registry.
+        if(auto id=world.objectIdentities->registeredId(target))
+            out.sensed.push_back({*id,point});
     };
     world.collisions.anyRootCandidate(settings.candidateRequest(position),[&](VehicleDynamics& target) {
-        accept(target.graph.nodes.front()->object,target.armor.count(0)!=0);return false;
+        if(!target.removed())accept(target.graph.nodes.front()->object,target.armor.count(0)!=0);
+        return false;
     });
     for(auto* soldier:world.collisions.soldierRootsInSphere(position,settings.radius))
-        accept(soldier->state().object,soldier->obstacleArmor()!=nullptr);
+        if(!soldier->removed())accept(soldier->state().object,soldier->obstacleArmor()!=nullptr);
     return out;
 }
 }

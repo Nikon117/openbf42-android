@@ -93,6 +93,8 @@ public:
     SoldierVisualDefinition definition;
     SoldierBodyPose body;
     std::vector<SoldierSkinnedPart> parts;
+    struct RigidPart {SoldierVisualPart definition;const Mesh* mesh;};
+    std::vector<RigidPart> rigidParts;
     std::unique_ptr<AnimatedBundleModel> face;
     SoldierBodyVisualModel(Vfs&,SoldierVisualDefinition,const AnimationStates&,unsigned& globalVariantOrdinal);
     void setFaceState(const std::string&,const AnimationRandom&);

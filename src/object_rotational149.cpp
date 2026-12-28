@@ -5,10 +5,29 @@
 #include "console_reused_float.hpp"
 #include "original_console_float.hpp"
 #include <map>
+#include <limits>
 #include <sstream>
 
 namespace bf {
 namespace {
+const std::map<std::string,float ObjectEngineTemplate149::*> engineScalars={
+    {"torque",&ObjectEngineTemplate149::torque},{"differential",&ObjectEngineTemplate149::differential},
+    {"nopropellereffectatspeed",&ObjectEngineTemplate149::noPropellerEffectAtSpeed},
+    {"gearup",&ObjectEngineTemplate149::gearUp},{"geardown",&ObjectEngineTemplate149::gearDown},
+    {"gearchangetime",&ObjectEngineTemplate149::gearChangeTime},{"heatincrement",&ObjectEngineTemplate149::heatIncrement},
+    {"coolingfactor",&ObjectEngineTemplate149::coolingFactor}};
+
+// Win32 EngineTemplate converters 0x52c5c0..0x52d340 each keep their own
+// zero-initialized float. BFCPRT 0x7c09af7b..94 leaves it unchanged when
+// extraction fails. Scope those slots to one ordered script load.
+bool extractEngineScalar(const std::string& argument,float& slot) {
+    std::istringstream input(argument);
+    input.imbue(std::locale::classic());
+    float value;
+    if(!readOriginalConsoleFloat(input,value)||!std::isfinite(value))return false;
+    slot=value;
+    return true;
+}
 V3 readVector(const std::string& argument,const std::string& property) {
     const auto axes=originalConsoleReusedFloatComponents<3>(argument,property);
     return {axes[0],axes[1],axes[2]};
@@ -63,15 +82,32 @@ PassiveVehicleWing originalConstructWing149(const ObjectTemplateDeclaration& d) 
     return result;
 }
 
+bool projectOriginalEngineScalar149(const std::string& property,const AiStartupCommand& command,
+        std::map<std::string,float>& slots,std::map<std::string,std::string>& properties,
+        std::vector<std::string>& warnings) {
+    const auto name=property.rfind("set",0)==0||property.rfind("get",0)==0?property.substr(3):property;
+    if(!engineScalars.count(name))return false;
+    originalConsoleArgumentCount(command.args.size(),0,1);
+    if(command.args.empty())return true;
+    const auto& argument=command.args.front();
+    auto& slot=slots[name];
+    if(extractEngineScalar(argument,slot))properties["set"+name]=argument;
+    else{
+        std::ostringstream value;
+        value.imbue(std::locale::classic());
+        value.precision(std::numeric_limits<float>::max_digits10);
+        value<<slot;
+        properties["set"+name]=value.str();
+        warnings.push_back(command.source.file+":"+std::to_string(command.source.line)+": "+command.name+
+            " retained "+value.str()+" after invalid argument '"+argument+"'");
+    }
+    return true;
+}
+
 bool applyOriginalRotationalProperty149(ObjectTemplateDeclaration& d,const std::string& property,const AiStartupCommand& command,
-                                        std::map<std::string,OriginalConsoleBoolArgument>& boolArguments) {
+                                        std::map<std::string,OriginalConsoleBoolArgument>& boolArguments,
+                                        std::map<std::string,float>& engineArguments) {
     const auto nameWithoutPrefix=property.rfind("set",0)==0||property.rfind("get",0)==0?property.substr(3):property;
-    static const std::map<std::string,float ObjectEngineTemplate149::*> engineScalars={
-        {"torque",&ObjectEngineTemplate149::torque},{"differential",&ObjectEngineTemplate149::differential},
-        {"nopropellereffectatspeed",&ObjectEngineTemplate149::noPropellerEffectAtSpeed},
-        {"gearup",&ObjectEngineTemplate149::gearUp},{"geardown",&ObjectEngineTemplate149::gearDown},
-        {"gearchangetime",&ObjectEngineTemplate149::gearChangeTime},{"heatincrement",&ObjectEngineTemplate149::heatIncrement},
-        {"coolingfactor",&ObjectEngineTemplate149::coolingFactor}};
     const auto engineScalar=engineScalars.find(nameWithoutPrefix);
     if(nameWithoutPrefix=="inverseheatbar"||nameWithoutPrefix=="heatbartype"){
         if(!d.engine)throw OriginalConsoleError("Method is not active!");
@@ -92,8 +128,11 @@ bool applyOriginalRotationalProperty149(ObjectTemplateDeclaration& d,const std::
         if(!d.engine)throw OriginalConsoleError("Method is not active!");
         if(command.args.size()>1)throw OriginalConsoleError("Too many arguments, the max no of arguments is 1!");
         if(command.args.empty())return true;
-        if(engineScalar!=engineScalars.end())(*d.engine).*(engineScalar->second)=readFloat(command.args.front());
-        else{
+        if(engineScalar!=engineScalars.end()){
+            auto& slot=engineArguments[nameWithoutPrefix];
+            extractEngineScalar(command.args.front(),slot);
+            (*d.engine).*(engineScalar->second)=slot;
+        }else{
             const int value=readInteger(command.args.front());
             if(nameWithoutPrefix=="numberofgears")d.engine->gears=unsigned(std::clamp(value,1,5));
             else if(value>=0&&value<=26)d.engine->type=value;

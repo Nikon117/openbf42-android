@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "soldier_preview.hpp"
+#include "scenery_collision.hpp"
 #ifdef __ANDROID__
 #include "frame_workers.hpp"
 #endif
@@ -68,7 +69,7 @@ struct SoldierPreview::SharedScene {
         float radius;
         std::optional<SoldierLadderGeometry> ladder;
         bool obstacle=false;uint64_t objectId=0;float obstacleDamage=5;uint32_t collisionGroups=0;
-        const Instance* sceneInstance=nullptr;V3 scale={1,1,1};uint64_t poseRevision=0;bool tree=false;
+        const Instance* sceneInstance=nullptr;V3 scale={1,1,1};uint64_t poseRevision=0;
     };
     const Scene* source;
     AnimationStates definitions;
@@ -90,6 +91,7 @@ struct SoldierPreview::SharedScene {
         shapes.reserve(scene.instances.size());lookup.reserve(scene.instances.size());
         uint32_t id=1;
         for(const auto& instance:scene.instances) {
+            if(!instance.collisionEnabled)continue;
             const auto& mesh=scene.meshes.at(instance.mesh);if(mesh.collisionLods.empty())continue;
             auto shape=std::make_unique<Shape>();auto& s=*shape;
             s.obstacle=instance.type=="obstacle";s.objectId=instance.objectId;
@@ -107,24 +109,19 @@ struct SoldierPreview::SharedScene {
             demand(std::fabs(simd::dot(s.node.world.columns[0].xyz,s.node.world.columns[1].xyz))<.0001f&&
                 std::fabs(simd::dot(s.node.world.columns[0].xyz,s.node.world.columns[2].xyz))<.0001f&&
                 std::fabs(simd::dot(s.node.world.columns[1].xyz,s.node.world.columns[2].xyz))<.0001f,"Preview scene contains unresolved shear");
-            bool tree=instance.mesh.rfind("treemesh/",0)==0;
-            s.scale=scale;s.tree=tree;
+            s.scale=scale;
             if(instance.moving){s.sceneInstance=&instance;s.poseRevision=instance.poseRevision;movingShapes.push_back(&s);}
-            s.binding=std::make_unique<MeshCollisionBinding>(mesh.collisionLods,selections[instance.mesh],
-                tree?MeshCollisionBinding::Kind::Tree:MeshCollisionBinding::Kind::Standard);
-            if(tree)s.binding->treeWorld=treeCollisionTransform(s.node.world,scale);
-            else s.binding->standardScale=scale;
-            GeometryBounds scaled{mesh.bounds.minimum*scale,mesh.bounds.maximum*scale};s.radius=scaled.originRadius();
+            s.binding=bindSceneryCollision(mesh,selections[instance.mesh],scale);
+            s.radius=s.binding->geometry.radius();
             if(instance.ladder) {
                 // StandardMesh::setScale0x870a80 scales both cached box
                 // corners; ladder queries0xe06fc read that box through+1c.
                 // The object pose and fixed body offsets remain unscaled.
-                demand(!tree,"Unresolved tree ladder geometry");
+                demand(instance.mesh.rfind("treemesh/",0)!=0,"Unresolved tree ladder geometry");
+                GeometryBounds scaled{mesh.bounds.minimum*scale,mesh.bounds.maximum*scale};
                 s.ladder=SoldierLadderGeometry{s.node.world,scaled};
             }
             s.node.geometry=&s.binding->geometry;s.cache.owner=&s.node;
-            s.binding->geometry.radius=[p=&s]{return p->radius;};
-            s.binding->geometry.queryScale=[scale]()->std::optional<V3>{return scale;};
             s.grid={&s.node,[p=&s]{return p->radius;}};s.entry={&s.grid,0,0,id++};
             routing.bindFlagRouting(s.entry);routing.registerObject(s.entry);schedule.refresh(s.entry);
             lookup.emplace(&s.grid,&s);
@@ -192,6 +189,9 @@ struct SoldierPreview::Impl {
     enum class PlayerPhase {Idle,Normal,Integrated};
     PlayerPhase playerPhase=PlayerPhase::Idle;
     bool deferPlayerPhysics=false;
+    // A station can release its player between the input, physics and
+    // collision callbacks (guided control, loss of the vehicle or death).
+    bool restoredFromSeat=false;
     VehicleExitCollisionWindow exitWindow;
     const AnimationStates& definitions;
     std::optional<AnimationInstance> lower,upper,overlay;
@@ -202,6 +202,7 @@ struct SoldierPreview::Impl {
     M4 shakeTransform=matrix_identity_float4x4;
     V3 camera={0,0,0};
     std::optional<float> fixedHeading;
+    bool supportsProne=false;
     std::optional<SoldierLookLimits> lookLimits;
     SoldierLook look;
     bool swimmingEnabled=false;
@@ -302,8 +303,9 @@ struct SoldierPreview::Impl {
         }
         if(fixedHeading) {
             demand(std::isfinite(*fixedHeading)&&lower&&cameras,"Prone trial needs heading, animations and pose cameras");
-            for(auto name:{"Lb_StandToLie","Lb_CrouchToLie","Lb_LieToCrouch","Lb_LieToStand","Lb_RunStandToLie","Lb_Lie"})
-                demand(definitions.find(name)>=0,"Missing prone trial animation");
+            // The active state machine owns the set of available stances.
+            // Some mods intentionally omit the entire prone branch.
+            supportsProne=definitions.find("Lb_Lie")>=0;
             auto rotation=transform(V3{0,0,0},V3{*fixedHeading*180.0f/3.14159265358979323846f,0,0});
             for(unsigned i=0;i<3;++i)soldier.world.columns[i]=rotation.columns[i];
         }
@@ -506,7 +508,7 @@ struct SoldierPreview::Impl {
                 demand(std::fabs(simd::length(world.columns[axis].xyz)-s.scale[axis])<.0001f,"Animated scenery changed collision scale");
                 world.columns[axis].xyz/=s.scale[axis];
             }
-            s.node.world=world;if(s.tree)s.binding->treeWorld=treeCollisionTransform(world,s.scale);
+            s.node.world=world;
             if(s.ladder)s.ladder->world=world;
             s.node.updatePoseFlags(0x00500020);s.poseRevision=instance.poseRevision;
         }
@@ -699,11 +701,16 @@ struct SoldierPreview::Impl {
                 if(itemReady&&!equippedItem.empty())setUpperState(definitions.find(std::string("Ub_")+std::string(target).substr(3)));
             }
             if(fixedHeading) {
-                input.set(28,prone?1:0);
+                input.set(28,prone&&supportsProne?1:0);
                 float currentScale=definitions.states.at(lower->current).movement[0];
                 if(auto target=soldierProneState(input.get(28),originalFlags,frame.support.flags,false,specialFall,forward,currentScale)) {
-                    lower->setCurrent(definitions.find(target));
-                    if(itemReady&&!equippedItem.empty())setUpperState(definitions.find(std::string("Ub_")+std::string(target).substr(3)));
+                    if(int state=definitions.find(target);state>=0){
+                        lower->setCurrent(state);
+                        if(itemReady&&!equippedItem.empty()){
+                            int upperState=definitions.find(std::string("Ub_")+std::string(target).substr(3));
+                            if(upperState>=0)setUpperState(upperState);
+                        }
+                    }
                 }
             }
             // 0xd80c0: mask the animation input only for missing support. Do not
@@ -922,7 +929,7 @@ bool SoldierPreview::beginPlayerSimulation(const SoldierPreviewInput& input){
         "Independent movement requires decoded original action axes");
     if(i.removed()||!i.stopped.empty())return false;
     if(i.parachute&&soldierDeploysParachute(input.parachute,i.dead,i.lower->name()=="Lb_ParachuteFall"))i.setParachuting(true);
-    i.playerPhase=Impl::PlayerPhase::Normal;i.deferPlayerPhysics=true;
+    i.restoredFromSeat=false;i.playerPhase=Impl::PlayerPhase::Normal;i.deferPlayerPhysics=true;
     try{i.step(input.forward,input.strafe,input.walk,*i.fixedHeading,input.jump,input.crouch,input.prone,&input);}
     catch(...){i.deferPlayerPhysics=false;i.playerPhase=Impl::PlayerPhase::Idle;throw;}
     i.deferPlayerPhysics=false;
@@ -930,7 +937,12 @@ bool SoldierPreview::beginPlayerSimulation(const SoldierPreviewInput& input){
     return true;
 }
 void SoldierPreview::integratePlayerSimulation(){
-    auto& i=*impl;demand(i.playerPhase==Impl::PlayerPhase::Normal,"Independent player integration requires normal update");
+    auto& i=*impl;
+    // A restored root inherits the station's input tick. Integrate its exit
+    // pose once without replaying the player's buttons or weapon update.
+    const bool restored=i.playerPhase==Impl::PlayerPhase::Idle&&i.restoredFromSeat&&!seated();
+    demand(i.playerPhase==Impl::PlayerPhase::Normal||restored,"Independent player integration requires normal update");
+    i.restoredFromSeat=false;
     if(!i.removed())integrateRootSoldierFrame(i.frame,i.parameters);
     i.playerPhase=Impl::PlayerPhase::Integrated;
 }
@@ -1015,7 +1027,16 @@ void SoldierPreview::finishGridCohort(const std::vector<SoldierPreview*>& cohort
     for(auto* actor:cohort){auto& i=*actor->impl;i.schedule.updateOtherMovers(i.routing.calls());i.sharedGridPhase=Impl::SharedGridPhase::Notified;}
 }
 void SoldierPreview::finishPlayerSimulation(uint32_t worldStamp,const std::function<void(float)>& vehicles){
-    auto& i=*impl;demand(i.playerPhase==Impl::PlayerPhase::Integrated,"Independent collision requires completed player integration");
+    auto& i=*impl;
+    if(i.playerPhase==Impl::PlayerPhase::Idle&&i.restoredFromSeat&&!seated()){
+        // The vehicle integrated this tick and released the player during
+        // the world pass. Its contacts belong to that body. The new root
+        // has no swept segment or pre-exit grid notification to consume.
+        i.restoredFromSeat=false;
+        if(i.sharedGridPhase==Impl::SharedGridPhase::Notified)i.sharedGridPhase=Impl::SharedGridPhase::Idle;
+        return;
+    }
+    demand(i.playerPhase==Impl::PlayerPhase::Integrated,"Independent collision requires completed player integration");
     if(!i.removed()){
         // Preview static scenery retains a private cache. Drain that cache but
         // use the supplied shared collision stamp; never advance world physics.
@@ -1130,6 +1151,14 @@ bool SoldierPreview::exitedVehicle(const ObjectNode& n) const{return impl->exitW
 void SoldierPreview::attachVehicleSeat(ObjectNode& seat,bool seatless) {
     auto& i=*impl;demand(!seated(),"Soldier is already seated");
     seat.appendChild(i.soldier);i.mountedCollisionGroups|=3;
+    i.restoredFromSeat=false;
+    if(playerSimulationPending()){
+        // A delayed weapon update can transfer control after the foot input
+        // has completed. Commit its normal clock; the new station owns the
+        // remaining physics callbacks and the grid now follows its parent.
+        ++i.frames;i.playerPhase=Impl::PlayerPhase::Idle;
+        if(i.sharedGridPhase==Impl::SharedGridPhase::Notified)i.sharedGridPhase=Impl::SharedGridPhase::Idle;
+    }
     i.ladder={};i.parameters.gravityModifier=1;
     // PCO::enter 0x154c20 sets disabled1. updateFlags arguments are set,clear;
     // BCompositeObject 0x7fdb5c computes (flags | set) & ~clear.
@@ -1149,6 +1178,7 @@ void SoldierPreview::detachVehicleSeat(M4 world,V3 speed) {
     auto& i=*impl;demand(seated(),"Soldier is not seated");
     i.shakeTransform=matrix_identity_float4x4;
     i.soldier.parent->removeChild(i.soldier);i.mountedCollisionGroups&=~3u;
+    i.restoredFromSeat=true;
     // Both player exits and hosted seat transfers detach here. Invalidate
     // the old seat targets before the next skeleton solve, even if another
     // station is entered without an intervening visual frame.

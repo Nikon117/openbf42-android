@@ -42,7 +42,11 @@ public:
         if(console.diagnostics.size()!=before||key=="const")return {};
         originalConsoleArgumentCount(arguments.size(),1,1);
         if(!hasSelection)return {};
-        const auto& value=arguments.front();
+        return parse(key,arguments.front());
+    }
+    // Reuse the same conversion after a caller's own CON scope has expanded
+    // script variables and engine constants.
+    static Mask parse(const std::string& key,const std::string& value){
         std::istringstream in(value);uint64_t number=0;std::string extra;
         if(value.empty()||value.front()=='-'||!(in>>number)||(in>>extra)||number>UINT32_MAX)
             throw std::runtime_error("Unresolved "+key+" numeric argument: "+value);

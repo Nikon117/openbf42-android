@@ -16,6 +16,7 @@ namespace bf {
 std::string FrontMatchSettings::levelScript()const {
     // Setup::startSinglePlayerGame 0x5dac5c..0x5dacc0 chooses the original team script.
     // Multiplayer Create chooses its selected mode instead.
+    if(captureTheFlag)return "Ctf.con";
     if(cooperative)return "Coop.con";
     if(versusAI)return team==1?"SinglePlayerAxis.con":"SinglePlayerAllied.con";
     return "Conquest.con";
@@ -58,6 +59,9 @@ static FrontSkirmishSettings loadSkirmish(const std::function<std::optional<std:
     AiStartupConsole console(read,
         [&](const AiStartupCommand& cmd)->AiStartupCommandResult{
             const auto name=canonical(cmd.name);
+            if((name=="game.servername"||name=="game.setservername")&&cmd.args.size()==1){
+                result.serverName=cmd.args.front();return {AiStartupCommandStatus::Applied,{}};
+            }
             const auto value=integer(cmd);if(!value)return {};
             if(name=="game.setskirmishaiskill")result.aiSkill=*value;
             else if(name=="game.setskirmishbotratio")result.botRatio=*value;
@@ -102,6 +106,9 @@ std::optional<unsigned> FrontSkirmishSettings::levelPlayers(Vfs& files,const std
         return {AiStartupCommandStatus::Applied,{}};
     });
     console.relativePaths=true;console.constant=originalAiStartupConstant;
+    auto context=files.levelScriptMode;
+    context={LevelScriptMode::Role::Single,2};
+    console.readProperty=[&](const std::string& name){return context.readProperty(name);};
     const auto root=std::filesystem::path(prefix);
     const auto script=root/(team==1?"SinglePlayerAxis.con":"SinglePlayerAllied.con");
     // GameServer::init initializes capacity16 (0x3e53b0); game and level
@@ -124,6 +131,7 @@ bool FrontSkirmishSettings::set(const std::string& key,float value){
 FrontMatchSettings FrontSkirmishSettings::match(unsigned base,int team)const{
     demand(team==1||team==2,"Invalid singleplayer team");
     FrontMatchSettings out;out.team=team;
+    out.serverName=serverName;
     const int total=population(base,botPercent);demand(total>0,"Singleplayer population must be positive");
     out.players=unsigned(total);out.cpuPercent=cpuPercent;
     const int lives[]={1,5,10,20};out.ticketLossPerDeath=deathPenalty>=1&&deathPenalty<=4?lives[deathPenalty-1]:5;
@@ -231,14 +239,17 @@ void FrontCreateSettings::bind(SpawnMenuView& state)const{
 }
 bool FrontCreateSettings::editable(const std::string& key){
     static const std::set<std::string> supported={"Host/Create/ServerName","Host/Create/MaxPlayers",
-        "Host/Create/GameTime","Host/Create/SpawnTime",
+        "Host/Create/GameTime","Host/Create/SpawnTime","Host/Create/ScoreLimit",
         "Host/Create/Tickets","Host/Create/AlliedTeamRatio","Host/Create/AxisTeamRatio",
         "Host/Create/Coop/CoopAiSkill","Host/Create/Coop/CoopCpu"};
     return supported.count(key)!=0;
 }
 FrontMatchSettings FrontCreateSettings::match(int team)const{
     FrontMatchSettings out;out.team=team;
+    if(const auto i=strings.find("Host/Create/ServerName");i!=strings.end())out.serverName=i->second;
     out.players=unsigned(numbers.at("Host/Create/MaxPlayers"));out.cooperative=numbers.at("Host/Create/GameType")==4;out.versusAI=out.cooperative;
+    out.captureTheFlag=numbers.at("Host/Create/GameType")==1;
+    out.scoreLimit=unsigned(std::max(0.f,numbers.at("Host/Create/ScoreLimit")));
     out.botSkill=numbers.at("Host/Create/Coop/CoopAiSkill")/100.f;
     out.cpuPercent=int(numbers.at("Host/Create/Coop/CoopCpu"));
     out.teamRatio={0,numbers.at("Host/Create/AxisTeamRatio"),numbers.at("Host/Create/AlliedTeamRatio")};

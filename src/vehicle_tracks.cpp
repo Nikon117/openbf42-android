@@ -3,7 +3,7 @@
 #include "binary.hpp"
 #include <algorithm>
 #include <array>
-#include <sstream>
+#include "console_reused_float.hpp"
 #pragma STDC FP_CONTRACT OFF
 namespace bf {
 namespace {
@@ -23,8 +23,10 @@ unsigned vertexHash(V3 p) {
 }
 V2 speed(const VehicleNode& node) {
     auto it=node.properties.find("setanimatedtexturespeed");if(it==node.properties.end())return {0,0};
-    auto text=it->second;std::replace(text.begin(),text.end(),'/',' ');std::istringstream in(text);float x,y;std::string rest;
-    demand(bool(in>>x>>y)&&!(in>>rest)&&std::isfinite(x)&&std::isfinite(y),"Invalid animated texture speed");return {x,y};
+    // The registered two-component command reads float, separator, float
+    // (0x4eef11..0x4eef33). Any extra vector axis remains unread.
+    const auto uv=originalConsoleReusedFloatComponents<2>(it->second,it->first);
+    return {uv[0],uv[1]};
 }
 }
 static std::vector<TrackBone> trackSkeleton(const Bytes& bytes,std::vector<M4>* bases) {

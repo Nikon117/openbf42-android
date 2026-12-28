@@ -173,6 +173,11 @@ VehicleSoundScript VehicleSoundScript::parse(const std::string& text) {
         else if(key=="doppleroff")layer->doppler=false;
         else if(key=="mindistance")layer->minDistance=number();
         else if(key=="volume")layer->volume=number();
+        else if(key=="pan")layer->pan=std::clamp(number(),0.f,1.f);
+        else if(key=="stop"){
+            demand(arg=="finishsample"||arg=="immediate"||arg=="immediatereset","Unsupported sound stop");
+            layer->finishSample=arg=="finishsample";layer->resetOnStop=arg=="immediatereset";
+        }
         else if(key=="addgroup"){demand(arg=="volume"&&bool(tokens>>std::quoted(layer->volumeGroup)),"Unsupported sound group");}
         else if(key=="priority")layer->priority=int(number());
         else if(key=="relativeposition")demand(args=="0/0/0","Unresolved sound offset");
@@ -190,7 +195,6 @@ VehicleSoundScript VehicleSoundScript::fromPerformance(const GameplaySoundPerfor
         if(patch.randomPlay)continue; // A random group must never play all layers at once.
         for(const auto& definition:patch.layers) {
             if(!definition.sound.sample&&!definition.sound.silentRecording())continue;
-            if(definition.finishSample)continue;
             auto layer=definition.sound;layer.randomPitchLow=definition.randomPitchLow;layer.randomPitchHigh=definition.randomPitchHigh;
             layer.relativePosition=definition.relativePosition;layer.volumeTrigger=definition.volumeTrigger;
             layer.finishSample=definition.finishSample;out.layers.push_back(std::move(layer));
@@ -371,6 +375,8 @@ void VehicleSoundScene::updateAudio(float seconds,const std::vector<EngineSoundI
             auto& layer=script.layers[n];auto& voice=p.voices[n];
             if(!layer.sample)continue;
             bool released=p.controls.release>=0;
+            if(released&&layer.resetOnStop&&!layer.release){voice={};voice.played=true;continue;}
+            if(released&&layer.finishSample&&!layer.release)continue;
             bool releaseFade=std::any_of(layer.effects.begin(),layer.effects.end(),[](const auto& e){return !e.pitch&&e.source==SoundEnvelope::Source::Release;});
             bool eligible=layer.release?released:!(released&&layer.loop&&!releaseFade);
             auto position=in.pose?originalTransformPoint(*in.pose,layer.relativePosition):in.position+layer.relativePosition;
@@ -393,6 +399,7 @@ void VehicleSoundScene::updateAudio(float seconds,const std::vector<EngineSoundI
             if(voice.active&&volume>0) {
                 voice.pitchTime+=dt;if(voice.pitchTime>1.f/15){voice.pitch=layer.pitch(controls)+voice.randomPitch;voice.pitchTime=0;}
                 auto spatial=(p.attachToListener||!layer.spatial)?std::array<float,3>{1,1,1}:listenerSoundSpatial(position,layerDelta,inverse,layer.minDistance);
+                layer.balance(spatial);
                 voice.left=retailMacSoundGain(volume*volumes.global,spatial[2],spatial[0]);voice.right=retailMacSoundGain(volume*volumes.global,spatial[2],spatial[1]);
             }
         }
@@ -404,7 +411,7 @@ void VehicleSoundScene::render(float* output,size_t frames,uint32_t rate) {
         auto& p=patches[i];const auto& script=*scripts[i];
         auto& voice=p.voices[n];auto& layer=script.layers[n];if(!voice.active)continue;auto& sample=*layer.sample;
         const double step=soundSourceStep(sample.rate,voice.pitch,rate);
-        const bool repeat=layer.loop&&(p.controls.release<0||layer.repeatsAfterStop());
+        const bool repeat=layer.loop&&(p.controls.release<0||(!layer.finishSample&&layer.repeatsAfterStop()));
         voice.gain.set(voice.left,voice.right,repeat,rate);
         for(size_t frame=0;frame<frames;++frame) {
             if(voice.cursor>=sample.mono.size()) {

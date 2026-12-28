@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "spawn_map.hpp"
 #include "spawn_menu.hpp"
+#include "level_textures.hpp"
 #include "binary.hpp"
 #include <set>
 #include <sstream>
@@ -17,9 +18,11 @@ SpawnMapProfile SpawnMapProfile::load(Vfs& v,const std::string& levelPrefix){
 }
 SpawnMapProfile SpawnMapProfile::load(Vfs& v,const std::string& levelPrefix,const ConquestCatalog& conquest){
     SpawnMapProfile profile;auto prefix=canonical(levelPrefix);if(!prefix.empty()&&prefix.back()!='/')prefix+='/';
-    profile.background=prefix+"textures/ingamemap.dds";demand(v.contains(profile.background),"Original level map image missing");
+    profile.background=LevelTexturePaths(v,prefix).resolve(v,prefix+"textures/ingamemap.tga");
+    demand(v.contains(profile.background),"Original level map image missing");
     profile.neutralIcon=SpawnMenuProfile::textureAsset(v,"conp_neutral.tga",levelPrefix);profile.groupDot=SpawnMenuProfile::textureAsset(v,"Minimap/map_dot.tga",levelPrefix);profile.selectedGroupRing=SpawnMenuProfile::textureAsset(v,"Minimap/map_circle.tga",levelPrefix);
-    commands(v.text(prefix+"init.con"),[&](auto cmd,auto args){if(cmd=="game.setteamskin"){std::istringstream in(args);int team=0;std::string name;demand(bool(in>>team>>name),"Invalid original team skin");profile.teams[team].soldierTemplate=canonical(name);}});
+    const auto roster=conquest.roster?conquest.roster:LevelSoldierRoster::loadInit(v,levelPrefix);
+    for(const auto& [team,name]:roster->skins)profile.teams[team].soldierTemplate=canonical(name);
     std::map<std::string,Fields> soldiers;
     for(const auto& name:v.names())if(name.rfind("objects/soldiers/",0)==0&&name.size()>=12&&name.compare(name.size()-12,12,"/objects.con")==0) {
         for(auto& entry:templates(v.text(name)))if(string(entry.second,"type")=="bfsoldier")soldiers.insert_or_assign(entry.first,std::move(entry.second));

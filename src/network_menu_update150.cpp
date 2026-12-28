@@ -59,7 +59,7 @@ float StartupGraph::value(StartupObject* n,unsigned depth){
         if(t=="AddData")return left+right;
         if(t=="SubData")return left-right;
         if(t=="MulData")return left*right;
-        return left/right;
+        return menuQuotient(left,right);
     }
     if(t=="NotData")return n->objects[0]&&value(n->objects[0],depth+1)==0;
     if(t=="EqualData"||t=="NotEqualData"||t=="LessData"||t=="LessEqualData"||t=="AndData"||t=="OrData"){

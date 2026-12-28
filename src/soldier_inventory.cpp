@@ -4,6 +4,7 @@
 #include <iostream>
 #endif
 #include "object_kit151.hpp"
+#include "sound_script_path.hpp"
 #include "template_child_transform.hpp"
 #include "soldier_kit_world.hpp"
 #include "soldier_kit_geometry.hpp"
@@ -21,6 +22,8 @@ struct Template {
     std::map<std::string,std::string> properties;
     std::vector<Child> children;
     std::shared_ptr<ActiveKitProperties> activeKit;
+    std::map<unsigned,std::string> teamGeometry;
+    std::vector<std::string> soundScripts;
     std::vector<std::string> icons;
 };
 
@@ -55,8 +58,22 @@ SoldierInventoryCatalog SoldierInventoryCatalog::load(Vfs& assets,const std::vec
                 warning(command.source,"ObjectTemplate does not exist: "+args[0]+"; clearing active template");active.clear();
             }
         }else if(key.rfind("objecttemplate.",0)==0&&!active.empty()) {
-            auto& t=templates.at(active);const auto property=key.substr(15);
+            auto& t=templates.at(active);auto property=key.substr(15);
+            if(t.type=="handfirearms"&&(property=="crosshairicon"||property=="setcrosshairicon"||
+                property=="crosshairtype"||property=="setcrosshairtype")){
+                if(args.size()!=1)return {AiStartupCommandStatus::Applied,{}};
+                if(property.rfind("set",0)!=0)property="set"+property;
+            }
             if(t.type=="kitpart"||t.type=="activekitpart"){
+                if(property=="setteamgeometry"&&args.size()==2){
+                    unsigned team=0;std::istringstream value(args.front());
+                    if(value>>team)t.teamGeometry[team]=canonical(args[1]);
+                    return {AiStartupCommandStatus::Applied,{}};
+                }
+                if(property=="loadsoundscript"&&args.size()==1){
+                    t.soundScripts.push_back(objectSoundScriptPath(assets,command.source.file,args.front()));
+                    return {AiStartupCommandStatus::Applied,{}};
+                }
                 if(const auto* binding=kitPartBindingSetter(property)){
                     // Bare and prefixed variable names address a single field.
                     // A no-argument query must preserve the previous assignment.
@@ -73,6 +90,9 @@ SoldierInventoryCatalog SoldierInventoryCatalog::load(Vfs& assets,const std::vec
                 if(args.size()==1){t.children.push_back({canonical(args.front())});activeChild=int(t.children.size())-1;}
                 else warning(command.source,"addTemplate requires exactly one name");
             }
+            else if(property=="removetemplate"){
+                if(args.size()==1)removeTemplateChild(canonical(args.front()),activeChild,t.children);
+            }
             else if(property=="setactivetemplate") {require(args.size()==1,"Bundle child index requires one argument");selectTemplateChild(args,activeChild,t.children.size());}
             else if(property=="setrandomgeometries") {
                 require(args.size()==1||args.size()==2,"Bundle variant count requires an optional child index");
@@ -81,7 +101,7 @@ SoldierInventoryCatalog SoldierInventoryCatalog::load(Vfs& assets,const std::vec
             }
             else if(property=="addweaponicon") {require(args.size()==1,"Kit icon requires a name");t.icons.push_back(value);}
             else {
-                if((t.type=="kit"||t.type=="kitpart"||t.type=="activekitpart"||t.type=="simpleobject")&&
+                if((t.type=="kit"||t.type=="kitpart"||t.type=="activekitpart"||t.type=="simpleobject"||t.type=="bundle")&&
                     (property=="setposition"||property=="setrotation"))
                     try{applyTemplateChildTransform(property,args,activeChild,t.children);}
                     catch(const std::runtime_error& e){warning(command.source,active+" "+key+": "+e.what());}
@@ -95,9 +115,10 @@ SoldierInventoryCatalog SoldierInventoryCatalog::load(Vfs& assets,const std::vec
     console.projectCommand=[&](const std::string& key){
         if(key=="include"||key=="objecttemplate.create"||key=="objecttemplate.active")return true;
         if(key.rfind("objecttemplate.",0)!=0||active.empty())return false;
-        if(key=="objecttemplate.addtemplate"||key=="objecttemplate.setactivetemplate"||key=="objecttemplate.setrandomgeometries")return true;
+        if(key=="objecttemplate.addtemplate"||key=="objecttemplate.removetemplate"||key=="objecttemplate.setactivetemplate"||key=="objecttemplate.setrandomgeometries")return true;
         const auto& type=templates.at(active).type;
-        if(type=="simpleobject")return key=="objecttemplate.geometry"||key=="objecttemplate.setposition"||key=="objecttemplate.setrotation";
+        if(type=="spawnpoint")return true;
+        if(type=="simpleobject"||type=="bundle")return key=="objecttemplate.geometry"||key=="objecttemplate.setposition"||key=="objecttemplate.setrotation";
         return type=="kit"||type=="handfirearms"||type=="kitpart"||type=="activekitpart";
     };
     // Match the original global declaration stream, not an Objects.con-only
@@ -108,6 +129,7 @@ SoldierInventoryCatalog SoldierInventoryCatalog::load(Vfs& assets,const std::vec
     for(const auto& path:assets.names())if(path.rfind("objects/",0)==0)files.push_back({path,true});
     for(const auto& path:originalAiObjectConOrder("",files,false))
         require(console.run({path}),"Cannot read Kit object declarations in "+path);
+    runLevelStaticObjects(assets,assets.levelPrefix(),console);
     for(const auto& diagnostic:console.diagnostics)
         (diagnostic.originalError?out.consoleWarnings:out.issues).push_back(
             diagnostic.source.file+":"+std::to_string(diagnostic.source.line)+": "+diagnostic.message);
@@ -145,7 +167,7 @@ SoldierInventoryCatalog SoldierInventoryCatalog::load(Vfs& assets,const std::vec
     }
     auto geometry=SoldierKitGeometryCatalog::load(assets);
     for(const auto& [name,node]:templates)
-        if(node.type=="lodobject"||node.type=="animatedbundle"||node.type=="bundle"||node.type=="simpleobject")
+        if(node.type=="lodobject"||node.type=="animatedbundle"||node.type=="bundle"||node.type=="simpleobject"||node.type=="rotationalbundle")
             geometry->visualSources.emplace(name,node.source);
     out.geometryDeclarations=std::move(geometry);
 #ifdef OPENBF42_KIT_TEST
@@ -173,7 +195,7 @@ SoldierInventoryCatalog SoldierInventoryCatalog::load(Vfs& assets,const std::vec
         if(auto i=source.properties.find("settype");i!=source.properties.end())kit.type=i->second;
         if(auto i=source.properties.find("setkitteam");i!=source.properties.end())kit.team=unsigned(std::stoul(i->second));
         if(auto i=source.properties.find("setitemtype");i!=source.properties.end())kit.itemType=std::stoi(i->second);
-        kit.worldGeometry=SoldierKitWorldGeometry::load(assets,source.source,source.properties,out.geometryDeclarations);
+        kit.worldGeometry=SoldierKitWorldGeometry::load(assets,source.source,source.properties,out.geometryDeclarations,&out.consoleWarnings);
         for(const auto* key:{"timetoliveafterdeath","settimetoliveafterdeath"})
             if(auto i=source.properties.find(key);i!=source.properties.end()){
                 size_t used=0;kit.timeToLiveAfterDeath=std::stof(i->second,&used);
@@ -234,17 +256,27 @@ SoldierInventoryCatalog SoldierInventoryCatalog::load(Vfs& assets,const std::vec
                     HandWeaponDefinition item;try {item=HandWeaponDefinition::fromProperties(weapon.name,weapon.source,weapon.properties);}
                     catch(const std::exception& e){throw std::runtime_error(weapon.name+" "+weapon.source+": "+e.what());}
                     if(const auto grant=startingRounds.find(name);grant!=startingRounds.end())item.startingLooseRounds=grant->second;
-                    std::function<void(const std::string&,unsigned)> variants=[&](const std::string& name,unsigned depth){
-                        require(depth<32,"Recursive item child declarations");const auto found=templates.find(name);if(found==templates.end())return;
-                        for(size_t n=0;n<found->second.children.size();++n){const auto& child=found->second.children[n];
+                    // Use the authored child path, not just its template name.
+                    // The same subtree may appear twice with independent choices.
+                    auto variants=[&](auto&& visit,const std::string& name,unsigned depth,const std::string& path,
+                                      const std::string& parentKey,const std::string& parentChoice)->void{
+                        require(depth<32,"Recursive item child declarations");
+                        const auto found=templates.find(name);if(found==templates.end())return;
+                        for(size_t n=0;n<found->second.children.size();++n){
+                            const auto& child=found->second.children[n];
+                            const auto key=path+"/"+std::to_string(n);
                             if(child.variants>0){
                                 require(child.variants<256,"Item child variant count exceeds native projection");
-                                item.childVariants.push_back({name+"/"+std::to_string(n),child.name,unsigned(child.variants)});
-                                for(int v=1;v<=child.variants;++v){const auto alternative=templates.find(child.name+std::to_string(v));
-                                    require(alternative!=templates.end()&&alternative->second.children.empty(),"Missing or non-leaf item child variant");}
-                            }else variants(child.name,depth+1);
+                                item.childVariants.push_back({key,child.name,unsigned(child.variants),parentKey,parentChoice});
+                                for(int v=1;v<=child.variants;++v){
+                                    const auto option=child.name+std::to_string(v);
+                                    require(templates.count(option),"Missing item child variant: "+option);
+                                    visit(visit,option,depth+1,key,key,option);
+                                }
+                            }else visit(visit,child.name,depth+1,key,parentKey,parentChoice);
                         }
-                    };variants(name,0);
+                    };
+                    variants(variants,name,0,name,{},{});
                     require(item.itemIndex>0&&item.itemIndex<12,"Unsupported authored item index "+weapon.name);
                     require(slot<0||slot==item.itemIndex,"Alternate Kit weapons occupy different slots: "+child.name);
                     slot=item.itemIndex;out.items[name]=std::move(item);
@@ -263,7 +295,7 @@ SoldierInventoryCatalog SoldierInventoryCatalog::load(Vfs& assets,const std::vec
                 kit.itemRelative[slot]=placementTransform(child.position,child.rotation);
                 kit.priority.push_back(slot);
             } else if(t.type=="kitpart"||t.type=="activekitpart") {
-                kit.kitParts.push_back({child.name,unsigned(count),kit.priority.size()});
+                kit.kitParts.push_back({child.name,unsigned(count),kit.priority.size(),placementTransform(child.position,child.rotation)});
                 for(int index=0;index<std::max(1,count);++index) {
                     const auto name=count?child.name+std::to_string(index+1):child.name;
                     const auto entry=templates.find(name);
@@ -277,23 +309,32 @@ SoldierInventoryCatalog SoldierInventoryCatalog::load(Vfs& assets,const std::vec
                     }
                     if(auto i=partSource.properties.find("geometry");i!=partSource.properties.end())part.geometry=canonical(i->second);
                     if(auto i=partSource.properties.find("setcopylinkscount");i!=partSource.properties.end())part.copyLinksCount=std::stoi(i->second);
+                    if(auto i=partSource.teamGeometry.find(kit.team);i!=partSource.teamGeometry.end())part.geometry=i->second;
                     part.active=partSource.activeKit;
+                    part.soundScripts=partSource.soundScripts;
                     if(auto it=partSource.properties.find("overrideairmovementinhibitations");it!=partSource.properties.end())
                         part.overrideAirMovementInhibitations=it->second=="1";
                     std::set<std::string> parents;
-                    std::function<void(const Template&,M4)> children=[&](const Template& parent,M4 root){
+                    auto children=[&](auto&& visit,const Template& parent,M4 root,size_t ancestor)->void{
                         require(parents.insert(parent.name).second,"Recursive worn object "+parent.name);
                         for(const auto& member:parent.children){
-                            require(member.variants<=0,"Unsupported nested worn variants for "+member.name);
-                            auto found=templates.find(member.name);require(found!=templates.end(),"Missing worn child "+member.name);
-                            const auto& decl=found->second;const auto ref=decl.properties.find("geometry");
                             const auto matrix=originalMatrixMultiply(placementTransform(member.position,member.rotation),root);
-                            part.children.push_back({member.name,decl.type,ref==decl.properties.end()?"":canonical(ref->second),matrix});
-                            if(decl.type=="simpleobject")children(decl,matrix);
+                            const unsigned count=std::max(0,member.variants);
+                            require(count<256,"Worn child variant count exceeds native projection");
+                            for(unsigned option=1;option<=std::max(1u,count);++option){
+                                const auto key=count?member.name+std::to_string(option):member.name;
+                                auto found=templates.find(key);require(found!=templates.end(),"Missing worn child "+key);
+                                const auto& decl=found->second;const auto ref=decl.properties.find("geometry");
+                                const auto index=part.children.size();
+                                part.children.push_back({key,decl.type,ref==decl.properties.end()?"":canonical(ref->second),
+                                                         matrix,ancestor,count,option,{}});
+                                if(decl.type=="spawnpoint")part.children.back().spawnProperties=decl.properties;
+                                if(decl.type=="simpleobject"||decl.type=="bundle")visit(visit,decl,matrix,index);
+                            }
                         }
                         parents.erase(parent.name);
                     };
-                    children(partSource,matrix_identity_float4x4);
+                    children(children,partSource,matrix_identity_float4x4,SIZE_MAX);
                     kit.kitPartDefinitions.emplace(name,std::move(part));
                 }
             }
@@ -319,7 +360,7 @@ void SoldierInventory::clearItems(){
     // Native component removal is tied to the owned item, never deselection or
     // drop. The observer cannot retain a freed FireArms pointer after this call.
     if(itemRemoving_)for(auto& [slot,item]:items_){(void)slot;itemRemoving_(*item);}items_.clear();
-    objectOwner_=nullptr;objectKit_=nullptr;wornPartNames_.clear();
+    objectOwner_=nullptr;objectKit_=nullptr;wornPartNames_.clear();wornChildren_.clear();wornSpawns_.clear();
 }
 void SoldierInventory::constructItemObjectPoses(ObjectNode& kit){
     require(kit_&&!objectKit_,"Kit object pose construction lacks a fresh inventory");
@@ -356,8 +397,25 @@ void SoldierInventory::constructKitItems(const std::string& name) {
             const auto& worn=next.kitParts[part++];
             wornPartNames_.push_back(originalBundleVariantName(worn.base,worn.variants,*bundleOrdinal_));
             const auto def=next.kitPartDefinitions.find(wornPartNames_.back());
-            if(def!=next.kitPartDefinitions.end()&&def->second.active)
-                activeParts_.push_back({&def->second,ActiveKitState(*def->second.active)});
+            wornChildren_.emplace_back();
+            if(def==next.kitPartDefinitions.end())continue;
+            // Preorder traversal consumes an ordinal once per live declaration.
+            // Alternatives under an unselected parent must not advance the stream.
+            auto& live=wornChildren_.back();
+            live.reserve(def->second.children.size());
+            std::vector<unsigned> choices;
+            for(const auto& child:def->second.children){
+                bool on=child.parent==SIZE_MAX||live.at(child.parent);
+                if(on&&child.variants){
+                    const size_t scope=child.parent==SIZE_MAX?0:child.parent+1;
+                    if(scope>=choices.size())choices.resize(scope+1);
+                    if(child.option==1)choices[scope]=originalBundleVariantOrdinal(child.variants,*bundleOrdinal_);
+                    on=choices[scope]==child.option;
+                }
+                live.push_back(on);
+                if(on&&child.type=="spawnpoint")wornSpawns_.emplace_back(&child,originalMatrixMultiply(child.relative,worn.relative));
+            }
+            if(def->second.active)activeParts_.push_back({&def->second,ActiveKitState(*def->second.active),wornPartNames_.size()-1});
         }
         if(i==next.priority.size())break;
         const int slot=next.priority[i];auto key=next.items.at(slot);

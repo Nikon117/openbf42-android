@@ -19,6 +19,11 @@ void JeepLiveWorld::configureConquest(ConquestCatalog catalog,bool networkMode,s
         auto object=std::make_unique<ConquestFlagObject>(vehicleCatalog,point,point.team);
         collisions.addInitialStatic(object->graph());conquestObjects.push_back(std::move(object));
     }
+    for(const auto& base:conquest->catalog().bases){
+        auto object=std::make_unique<ConquestFlagObject>(vehicleCatalog,base.base,
+            placementTransform(base.position,base.rotation),base.team);
+        collisions.addInitialStatic(object->graph());conquestObjects.push_back(std::move(object));
+    }
     applyConquestControl(conquest->initialControlEvents());
 }
 std::vector<ConquestPlayer> JeepLiveWorld::conquestPlayers(SoldierPreview& soldier) {
@@ -78,7 +83,12 @@ void JeepLiveWorld::advanceConquestTickets(SoldierPreview& soldier,float seconds
     // clock before ticket/time-limit decisions. Do not use wall/render time.
     conquestWorldTime+=double(seconds);
     if(updateMapCollectibles)updateMapCollectibles(soldier,conquestWorldTime);
-    conquest->advanceTickets(seconds,conquestWorldTime,conquestAvailability(groups,conquestPlayers(soldier)));
+    auto players=conquestPlayers(soldier);
+    if(conquest->catalog().settings.captureTheFlag){
+        for(auto [id,team]:conquest->advanceFlags(seconds,players))
+            if(playerScored)playerScored(id,team,0);
+    }
+    conquest->advanceTickets(seconds,conquestWorldTime,conquestAvailability(groups,players));
 }
 void JeepLiveWorld::clearConquestWorld(SoldierPreview& soldier) {
     demand(conquest&&!conquest->playing(),"clearWorld requires an ended round");

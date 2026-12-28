@@ -24,6 +24,9 @@ struct ObjectRotationalConstruction149 {
 };
 ObjectRotationalConstruction149 originalConstructRotational149(ObjectNode&);
 PassiveVehicleWing originalConstructWing149(const ObjectTemplateDeclaration&);
+bool projectOriginalEngineScalar149(const std::string& property,const AiStartupCommand&,
+        std::map<std::string,float>& slots,std::map<std::string,std::string>& properties,
+        std::vector<std::string>& warnings);
 bool applyOriginalRotationalProperty149(ObjectTemplateDeclaration&,const std::string& property,const AiStartupCommand&,
-                                        std::map<std::string,OriginalConsoleBoolArgument>&);
+                                        std::map<std::string,OriginalConsoleBoolArgument>&,std::map<std::string,float>&);
 }

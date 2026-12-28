@@ -11,7 +11,7 @@ StaticCollision::StaticCollision(const Scene& scene){
         const Collider* detail=coarse;
         if(id<scene.instances.size()){
             const auto& instance=scene.instances[id];
-            if(instance.moving)return;
+            if(instance.moving||!instance.collisionEnabled)return;
             const auto found=scene.meshes.find(instance.mesh);
             if(found!=scene.meshes.end()){
                 const auto& lods=found->second.collisionLods;

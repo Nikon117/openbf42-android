@@ -11,6 +11,7 @@ struct SpawnMenuGroup {
     int id=0,team=-1;
     bool active=false;
     V3 position={0,0,0};
+    std::string icon;
 };
 struct SpawnMenuCentroidPoint { V3 position={0,0,0}; bool armorCritical=false; };
 V3 originalSpawnMenuCentroid(const std::vector<SpawnMenuCentroidPoint>&);

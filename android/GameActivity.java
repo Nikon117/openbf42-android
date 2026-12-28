@@ -72,6 +72,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private BinkMusic bink;
     private VideoView video;
     private String currentTrack="";
+    private boolean loopTrack=true;
     private volatile Surface surface;
     private volatile int serial=0,mode=-2;
     private volatile boolean active,closed,editing,inMovie;
@@ -82,11 +83,13 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private final ConcurrentLinkedQueue<Runnable> events=new ConcurrentLinkedQueue<>();
     private long ptr;
     private File game;
+    private boolean externalOnly,startPending=true;
+    private volatile boolean engineReady;
     private volatile boolean muted;
     private static final String TAG="OpenBF42";
 
     private void immersive(){
-        getWindow().getDecorView().setSystemUiVisibility(5894);
+        if(engineReady)getWindow().getDecorView().setSystemUiVisibility(5894);
     }
     @Override protected void onCreate(Bundle state){
         super.onCreate(state);
@@ -123,7 +126,6 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         progress.addView(progressBar,(int)(getResources().getDisplayMetrics().widthPixels*.45),-2);
         root.addView(progress);
         setContentView(root);
-        new Thread(null,this::engine,"OpenBF42",16*1024*1024).start();
     }
     @Override public void surfaceCreated(SurfaceHolder h){}
     @Override public void surfaceChanged(SurfaceHolder h,int format,int w,int height){
@@ -197,7 +199,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         }
     }
     private void requestGameAudio(){
-        if(!active||closed||focusRequest!=null)return;
+        if(!engineReady||!active||closed||focusRequest!=null)return;
         final int session=++focusSession;
         focusRequest=new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
             .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_GAME)
@@ -231,6 +233,10 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     }
     @Override protected void onResume(){
         super.onResume();active=true;immersive();updateGyro();
+        if(startPending){
+            startPending=false;
+            new Thread(null,this::engine,"OpenBF42",16*1024*1024).start();
+        }
         displays.registerDisplayListener(this,null);requestDisplayRate();
         musicFailures=0;
         requestGameAudio();
@@ -352,7 +358,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         if(next!=2&&next!=5)haptics.cancel();
         displayFps=0;
         progress.setVisibility(View.GONE);touch.reset();updateGyro();requestDisplayRate();
-        if(next==0){
+        if(next==0&&!externalOnly){
             android.content.SharedPreferences prefs=getSharedPreferences("mobile",MODE_PRIVATE);
             if(!prefs.getBoolean("hint2",false)){
                 Toast.makeText(this,"Hold the top left corner to open Mobile Settings.",Toast.LENGTH_LONG).show();
@@ -396,8 +402,14 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                     total+=entry.getSize();
                 }
             }
-            if(files.isEmpty()&&!new File(game,"Mods/bf1942/init.con").isFile())
-                throw new IOException("Add your Battlefield 1942 files with tools/Package-APK.cmd before installing.");
+            if(files.isEmpty()){
+                externalOnly=true;
+                // Let players merge the original PC folders, or copy bf1942
+                // into the existing Mods root in the Android Files app.
+                for(String folder:new String[]{"Mods","Movies"})new File(game,folder).mkdirs();
+                getContentResolver().notifyChange(DocumentsContract.buildRootsUri(GameDocuments.AUTHORITY),null);
+                return;
+            }
         }
         long done=0,last=0;
         byte[] buf=new byte[256*1024];
@@ -453,15 +465,45 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             }
         }
         getContentResolver().notifyChange(DocumentsContract.buildRootsUri(GameDocuments.AUTHORITY),null);
-        Log.i(TAG,"Game data ready at "+game.getAbsolutePath());
-        runOnUiThread(()->{status.setText("OpenBF42");progressBar.setProgress(1000);});
+    }
+
+    // No picker or background watcher. A missing install can be checked
+    // again on the next launch or after returning from the Files app.
+    private void showGameFolder(){
+        runOnUiThread(()->{
+            if(closed)return;
+            startPending=true;
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            status.setGravity(Gravity.CENTER);
+            String path=game.getAbsolutePath().replaceFirst("^/storage/emulated/[0-9]+/","");
+            status.setText("OpenBF42\n\nCopy your Battlefield 1942 folders (Mods and Movies) to\n"
+                +path+"/\n\nThen reopen OpenBF42.");
+            progressBar.setVisibility(View.GONE);
+        });
     }
 
     private void engine(){
         try{
             extract();
             if(closed)return;
-            ptr=create(game.getAbsolutePath());
+            if(externalOnly&&!new File(game,"Mods/bf1942/init.con").isFile()){
+                showGameFolder();return;
+            }
+            try{ptr=create(game.getAbsolutePath());}
+            catch(RuntimeException e){
+                if(!externalOnly)throw e;
+                Log.w(TAG,"Cannot open local game files",e);
+                showGameFolder();return;
+            }
+            if(closed)return;
+            engineReady=true;
+            Log.i(TAG,"Game data ready at "+game.getAbsolutePath());
+            runOnUiThread(()->{
+                if(closed)return;
+                getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                status.setText("OpenBF42");progressBar.setVisibility(View.VISIBLE);
+                progressBar.setProgress(1000);immersive();requestGameAudio();
+            });
             int attached=-1,lastMode=-2;
             boolean paused=false,audible=false;
             long previous=0,start=0;
@@ -559,7 +601,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             }).show();
     }
     private void onLoad(){runOnUiThread(()->{mode=3;touch.reset();});}
-    private void onMusic(String path){runOnUiThread(()->track(path));}
+    private void onMusic(String path,boolean loop){runOnUiThread(()->track(path,loop));}
     private void onEdit(String value,int limit,boolean numeric){
         editing=true;
         runOnUiThread(()->{
@@ -582,9 +624,9 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     private void finishEdit(String value){
         events.add(()->{submit(ptr,value);editing=false;});immersive();
     }
-    private void track(String name){
-        if(currentTrack.equals(name)||closed)return;
-        currentTrack=name;musicFailures=0;
+    private void track(String name,boolean loop){
+        if(closed||(currentTrack.equals(name)&&loopTrack==loop))return;
+        currentTrack=name;loopTrack=loop;musicFailures=0;
         if(music!=null){music.release();music=null;}
         if(bink!=null){bink.close();bink=null;}
         if(!name.isEmpty())startMusic();
@@ -602,22 +644,24 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         String name=currentTrack;
         if(name.isEmpty()||closed)return;
         if(name.toLowerCase(java.util.Locale.ROOT).endsWith(".bik")){
-            bink=new BinkMusic(name,canPlay());return;
+            bink=new BinkMusic(name,canPlay(),loopTrack);return;
         }
         try{
             music=new MediaPlayer();
             music.setOnErrorListener((player,what,extra)->{retryMusic(player);return true;});
             music.setDataSource(name);
-            music.setLooping(true);music.setVolume(.6f,.6f);music.prepare();
+            music.setLooping(loopTrack);music.setVolume(.6f,.6f);music.prepare();
             if(canPlay())music.start();
         }catch(Exception e){Log.w(TAG,"Music",e);retryMusic(music);}
     }
     private void playIntro(){
+        File mp4=new File(game,"Media/intro.mp4");
+        if(!mp4.isFile()){stopIntro();return;}
         syncPlayback();
         video=new VideoView(this);video.setZOrderOnTop(true);
         video.setAudioFocusRequest(AudioManager.AUDIOFOCUS_NONE);
         root.addView(video,new FrameLayout.LayoutParams(-1,-1,Gravity.CENTER));
-        video.setVideoPath(new File(game,"Media/intro.mp4").getPath());
+        video.setVideoPath(mp4.getPath());
         video.setOnCompletionListener(v->stopIntro());
         video.setOnErrorListener((v,a,b)->{stopIntro();return true;});
         video.setOnTouchListener((v,e)->{if(e.getActionMasked()==MotionEvent.ACTION_DOWN)stopIntro();return true;});

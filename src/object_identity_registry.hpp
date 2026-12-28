@@ -4,6 +4,8 @@
 #include <cstddef>
 #include <map>
 #include <list>
+#include <optional>
+#include <unordered_map>
 #include <vector>
 namespace bf {
 struct ObjectNode;
@@ -41,6 +43,8 @@ public:
     // Native convenience over getAllRegisteredObjects, not grid lookup. Missing
     // IDs return null without insertion; collision/noncollision grids differ.
     ObjectNode* registeredObject(uint32_t) const noexcept;
+    // Lowest live ID for this exact object, as in an ordered registry scan.
+    std::optional<uint32_t> registeredId(const ObjectNode&) const noexcept;
     void addObjectToPrecache(const ObjectTemplateDeclaration*);
     uint8_t addObjectSpawner(const ObjectIdentityEntry&);
     void removeObjectSpawner(const ObjectIdentityEntry&);
@@ -64,6 +68,8 @@ public:
 private:
     uint32_t lastAllocated_=0;
     std::map<uint32_t,ObjectNode*> registered_;
+    std::unordered_multimap<const ObjectNode*,uint32_t> idsByObject_;
+    void forgetId(const ObjectNode*,uint32_t) noexcept;
     std::map<uint32_t,ObjectNode*> spawners_; // ObjectManager +0x104
     std::map<uint32_t,ObjectNode*> supplyDepots_; // ObjectManager +0x110
     std::vector<ObjectNode*> queued_;

@@ -85,23 +85,53 @@ std::optional<CollisionMeshHit> faceHit(const CollisionMeshData& mesh,uint32_t i
 }
 }
 std::optional<CollisionMeshHit> collisionBspFaceHit(const CollisionMeshData& mesh,uint32_t face,simd::float3 start,simd::float3 end){return faceHit(mesh,face,start,end);}
-std::vector<uint32_t> collisionBspCandidates(const CollisionMeshData& mesh,simd::float3 start,simd::float3 end){
-    finite(start);finite(end);std::vector<uint32_t> result;if(mesh.bspNodes.empty())return result;
-    const auto segment=end-start;std::vector<bool> visited(mesh.bspFaces.size(),false);
-    std::function<void(int32_t,unsigned)> visit=[&](int32_t index,unsigned depth) {
+namespace {
+// Keep the serialized child and face order, including first-hit ties. The
+// local raycast consumes each candidate immediately. Only the portal API
+// needs to materialize a list. Never store query stamps on a shared mesh.
+template<class Consumer>
+void visitBspCandidates(const CollisionMeshData& mesh,simd::float3 start,simd::float3 end,Consumer consume){
+    if(mesh.bspNodes.empty())return;
+    const auto segment=end-start;
+    const auto words=(mesh.bspFaces.size()+63)/64;
+    std::array<uint64_t,16> small;
+    uint64_t* seen=small.data();
+    if(words>small.size()){
+        // Both consumers below are leaf operations. Each worker reuses its
+        // own scratch space, bounded by the BSP face limit in the reader.
+        thread_local std::vector<uint64_t> large;
+        if(large.size()<words)large.resize(words);
+        seen=large.data();
+    }
+    std::fill_n(seen,words,uint64_t{});
+    auto visit=[&](auto&& self,int32_t index,unsigned depth)->void {
         demand(index>=0&&size_t(index)<mesh.bspNodes.size()&&depth<64,"Invalid BSP traversal");
         const auto& node=mesh.bspNodes[index];
-        if(node.faces.empty()) {
+        if(node.faces.empty()){
             auto side=[&](simd::float3 p){return dot(p-node.planePoint,node.planeNormal)<0?2:1;};
             int mask=side(start)|side(end);
-            for(unsigned child=0;child<2;++child)if((mask&(1<<child))&&node.children[child]!=-1)visit(node.children[child],depth+1);
+            for(unsigned child=0;child<2;++child)
+                if((mask&(1<<child))&&node.children[child]!=-1)self(self,node.children[child],depth+1);
             return;
         }
-        for(auto f:node.faces) {
-            demand(f<visited.size(),"Invalid BSP face reference");if(visited[f])continue;visited[f]=true;
-            if(dot(mesh.bspFaces[f].normal,segment)>=0)continue;result.push_back(f);
+        for(auto f:node.faces){
+            demand(f<mesh.bspFaces.size(),"Invalid BSP face reference");
+            auto& word=seen[f>>6];
+            const uint64_t bit=uint64_t{1}<<(f&63);
+            if(word&bit)continue;
+            word|=bit;
+            if(dot(mesh.bspFaces[f].normal,segment)>=0)continue;
+            consume(f);
         }
-    };visit(0,0);return result;
+    };
+    visit(visit,0,0);
+}
+}
+std::vector<uint32_t> collisionBspCandidates(const CollisionMeshData& mesh,simd::float3 start,simd::float3 end){
+    finite(start);finite(end);
+    std::vector<uint32_t> result;
+    visitBspCandidates(mesh,start,end,[&](uint32_t f){result.push_back(f);});
+    return result;
 }
 std::optional<CollisionMeshHit> queryCollisionMeshLocal(const CollisionMeshData& mesh,
     simd::float3 start,simd::float3 direction,uint32_t materialFilter) {
@@ -114,10 +144,11 @@ std::optional<CollisionMeshHit> queryCollisionMeshLocal(const CollisionMeshData&
         if(hi<mesh.minimum[axis]||lo>mesh.maximum[axis])return {};
     }
     std::optional<CollisionMeshHit> result;
-    for(auto f:collisionBspCandidates(mesh,start,end)){
-        if(materialFilter==0&&mesh.bspFaces[f].material==90)continue;
+    visitBspCandidates(mesh,start,end,[&](uint32_t f){
+        if(materialFilter==0&&mesh.bspFaces[f].material==90)return;
         auto hit=faceHit(mesh,f,start,end);
         if(hit&&(!result||hit->segmentDistance<result->segmentDistance))result=hit;
-    }return result;
+    });
+    return result;
 }
 }

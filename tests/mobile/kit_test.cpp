@@ -16,9 +16,11 @@ int main(int argc,char** argv){
         auto file=std::find_if(maps.begin(),maps.end(),[&](const auto& p){return canonical(p.stem().string())==canonical(argv[3]);});
         demand(file!=maps.end(),"Unknown map");
         ModOverlay patch;Vfs data;activation.mountLevel(data,*file);
-        const bool solo=data.contains(data.levelPrefix()+"/singleplayerallied.con");
-        patch.mount(activation,data,solo?"SinglePlayerAllied.con":"Conquest.con");
-        data.levelScriptMode={solo?LevelScriptMode::Role::Single:LevelScriptMode::Role::ClientServer,2};
+        const bool tdm=std::getenv("OB42_TDM_ONLY");
+        const bool solo=!tdm&&data.contains(data.levelPrefix()+"/singleplayerallied.con");
+        const auto entry=solo?"SinglePlayerAllied.con":tdm?"TDM.con":"Conquest.con";
+        patch.mount(activation,data,entry);
+        data.levelScriptMode={solo?LevelScriptMode::Role::Single:LevelScriptMode::Role::ClientServer,tdm?3u:2u};
         std::vector<std::string> names;
         if(std::getenv("OB42_NAMED_KITS")){
             std::ifstream input(std::filesystem::path(argv[1])/"kits.txt");
@@ -45,6 +47,8 @@ int main(int argc,char** argv){
         if(std::getenv("OB42_NAMED_KITS"))for(auto& name:names)if(!catalog.kits.count(name))
             std::cout<<"MISSING_KIT "<<name<<std::endl;
         for(auto& issue:catalog.issues)std::cout<<"KIT_NOTE "<<issue<<"\n";
+        for(const auto& issue:catalog.consoleWarnings)if(issue.find("Missing Kit geometry file ")!=std::string::npos)
+            std::cout<<"KIT_MESH_WARNING "<<issue<<"\n";
         std::cout<<"LOADED "<<catalog.kits.size()<<" items="<<catalog.items.size()<<std::endl;
         if(catalog.kits.empty())return catalog.issues.empty()?0:1;
         auto projection=catalog.weaponProjection();projection.componentBinding=patch.vehicleBindings().accepts;
@@ -84,10 +88,21 @@ int main(int argc,char** argv){
         auto view=patch.vehicleView(activation,data,*file);
         auto bindings=patch.vehicleBindings();
         for(const auto& [id,kit]:catalog.kits)bindings.preloads.push_back(id);
-        auto models=VehicleModels::load(view?*view:data,data.levelPrefix(),solo?"SinglePlayer":"Conquest",
-            ConquestCatalog{},false,bindings);
+        const char* audit=std::getenv("OB42_DEPLOY_AUDIT");
+        const bool deployAudit=audit!=nullptr;
+        const bool mounted=audit&&std::string_view(audit)=="mounted";
+        ConquestCatalog mode;
+        // TDM has no Conquest ticket setup. Replay its normal host entry
+        // in the vehicle projection used to exercise the mounted factory.
+        if(mounted&&tdm)mode.startupScript=data.levelPrefix()+"/"+entry;
+        else if(mounted)mode=ConquestCatalog::loadScript(data,data.levelPrefix(),entry,true);
+        auto models=VehicleModels::load(view?*view:data,data.levelPrefix(),solo?"SinglePlayer":tdm?"TDM":"Conquest",
+            mode,mounted,bindings);
+        if(mounted){
+            patch.resolveSources(models);
+            for(auto& vehicle:models.vehicles)projection.vehicles.push_back(std::move(vehicle));
+        }
         projection.weaponTargets=std::move(models.weaponTargets);
-        bool deployAudit=std::getenv("OB42_DEPLOY_AUDIT");
         if(deployAudit)projection.spawnTemplates=models.spawnTemplates;
         auto weapons=VehicleWeaponCatalog::load(data,projection);
         for(auto& issue:weapons.issues)std::cout<<"ITEM_NOTE "<<issue<<"\n";
@@ -109,9 +124,10 @@ int main(int argc,char** argv){
         if(deployAudit){
             auto damage=DamageMaterials::load(data);
             // Isolate spawner lifecycle from UI and object obstructions.
-            for(auto& [id,p]:weapons.projectiles)if(!p.model.spawnChildren.empty())try{
-                auto owner=std::find_if(weapons.weapons.begin(),weapons.weapons.end(),[&projectile=id](auto& entry){
-                    return entry.second.handheld&&canonical(entry.second.projectile)==projectile;});
+            for(auto& [id,p]:weapons.projectiles)if(!p.model.spawnChildren.empty()||
+                std::any_of(p.model.nodes.begin(),p.model.nodes.end(),[](const auto& n){return bool(n.supply);}))try{
+                auto owner=std::find_if(weapons.weapons.begin(),weapons.weapons.end(),[&projectile=id,mounted](auto& entry){
+                    return entry.second.handheld!=mounted&&canonical(entry.second.projectile)==projectile;});
                 if(owner==weapons.weapons.end())continue;
                 if(argc>4&&id.find(argv[4])==std::string::npos)continue;
                 double time=0;ParticleRandom rng;
@@ -122,8 +138,44 @@ int main(int argc,char** argv){
                 w.configureSoldierView(1.f);w.configureVehicleSpawners();
                 VehicleWeaponShot shot;shot.weapon=owner->first;shot.projectile=id;
                 if(!p.networkableInfo.empty())w.weaponProjectiles().prepareWeaponPool(111,owner->second);
+                if(p.model.spawnChildren.empty()){
+                    // Exercise the actual projectile pool, depot stocks and transforms.
+                    auto& projectiles=w.weaponProjectiles();
+                    for(int repeat=0;repeat<2;++repeat){
+                        shot.world.columns[3].xyz=origin+V3{float(repeat)*10,2,13};
+                        const auto key=projectiles.spawn(p,shot,&actor.state().object,time,time,111,w.localPlayerOwner().player.id);
+                        unsigned visits=0;
+                        projectiles.visitSupplies([&,name=id](SupplyDepotState& state,ObjectNode& node,bool destroyed){
+                            ++visits;demand(!destroyed,"Newly deployed supply already destroyed");
+                            const auto& d=state.definition();if(!d.workOnSoldiers)return;
+                            ObjectNode soldier;soldier.flags=ObjectNode::rootFlag;
+                            SupplyTarget t;t.object=&soldier;t.maxHitpoints=100;t.team=d.team;
+                            float health=0;unsigned ammo=0;
+                            t.heal=[&](float amount){health+=amount;};
+                            for(const auto& a:d.ammunition)t.weapons.push_back({a.type,[&](unsigned n){ammo+=n;return 0u;}});
+                            const double interval=std::max(1.,double(d.updateInterval)+.01);
+                            auto tick=[&]{time+=interval;state.update(time,false,node,{t},{});};
+                            soldier.world.columns[3].xyz=node.worldPosition()+V3{d.radius+2,0,0};
+                            tick();
+                            demand(!ammo&&!health,"Out-of-range supply");
+                            soldier.world.columns[3].xyz=node.worldPosition();
+                            if(d.team){t.team=3-d.team;tick();demand(!ammo&&!health,"Hostile supply");t.team=d.team;}
+                            tick();
+                            if(d.healthRate>0&&d.healthStock!=0)demand(health>0,"No healing within radius");
+                            for(const auto& a:d.ammunition)if(a.rate*interval>=1&&a.stock!=0)demand(ammo,"No ammo within radius");
+                            std::cout<<"SUPPLY "<<name<<" health="<<health<<" ammo="<<ammo<<" team="<<d.team<<" radius="<<d.radius<<std::endl;
+                        });
+                        demand(visits&&projectiles.resetProjectile(key),"Supply did not deploy/reset");
+                        projectiles.visitSupplies([](auto&,auto&,bool){throw std::runtime_error("Reset supply still active");});
+                    }
+                    ++good;continue;
+                }
                 unsigned created=0;std::set<std::string> targets;
                 for(auto& sub:p.model.spawnChildren)for(auto& [side,name]:sub->definition.templates)targets.insert(name);
+                if(targets.empty()){
+                    std::cout<<"DORMANT_FACTORY "<<id<<std::endl;
+                    continue;
+                }
                 for(unsigned repeat=0;repeat<3;repeat++){
                     auto count=w.modelCount();
                     shot.world.columns[3].xyz=origin+V3{-10.f+10.f*repeat,2.f,13.f};
@@ -143,7 +195,7 @@ int main(int argc,char** argv){
                 std::cout<<"FACTORY_ERROR "<<id<<" "<<e.what()<<std::endl;++bad;
             }
             std::cout<<"FACTORIES good="<<good<<" bad="<<bad<<std::endl;
-            return bad?1:0;
+            return bad||(mounted&&argc>4&&!good)?1:0;
         }
         std::optional<SkeletalPose> kitPose;
         if(const char* skeleton=std::getenv("OB42_KIT_SKELETON")){
@@ -155,7 +207,14 @@ int main(int argc,char** argv){
             // creates a real, unclaimed map Kit in its vehicle grid. Its
             // first pickup and its subsequent drop use different owners.
             auto& geo=*k.worldGeometry;
-            fixture.meshes.try_emplace(geo.mesh,geo.geometry);
+            if(!geo.mesh.empty()){
+                // Retain real VFS path normalization, including declarations
+                // beginning with a backslash, not a raw filesystem lookup.
+                demand(data.contains(originalArchivePath(geo.mesh)),"Mounted Kit root is missing");
+                fixture.meshes.try_emplace(geo.mesh,geo.geometry);
+                if(geo.mesh.find("//")!=std::string::npos)
+                    std::cout<<"KIT_MESH_PATH "<<id<<" "<<originalArchivePath(geo.mesh)<<"\n";
+            }
             fixture.vehicles.clear();
             auto& placed=fixture.vehicles.emplace_back();
             placed.name=id;placed.team=k.team;placed.world.columns[3].xyz=origin;
@@ -166,6 +225,8 @@ int main(int argc,char** argv){
             unsigned variants=1;
             for(auto& [slot,variant]:k.weaponVariants)variants=std::max(variants,variant.count);
             for(auto& part:k.kitParts)variants=std::max(variants,part.variants);
+            for(const auto& [name,part]:k.kitPartDefinitions)
+                for(const auto& child:part.children)variants=std::max(variants,child.variants);
             for(const auto& [slot,name]:k.items){
                 auto variant=k.weaponVariants.find(slot);
                 for(unsigned i=1;i<=(variant==k.weaponVariants.end()?1:variant->second.count);++i){
@@ -204,6 +265,11 @@ int main(int argc,char** argv){
                 for(const auto& [slot,name]:k.items)
                     demand(weapons.weapons.count(name),("Missing weapon "+name).c_str());
                 w.pickupIndependentItem(owner);
+                if(k.worldGeometry&&k.worldGeometry->mesh.empty()){
+                    demand(!k.worldGeometry->collisionPhysics&&k.worldGeometry->geometry.parts.empty(),
+                           "Meshless kit received synthetic collision or visual geometry");
+                    std::cout<<"KIT_NO_MESH "<<id<<"\n";
+                }
                 auto serial=owner.hand.kitOwner;
                 auto* retained=w.soldierInventory();
                 demand(serial&&retained&&retained->kit()&&canonical(retained->kit()->name)==id,"Could not pick up the unclaimed Kit");
@@ -218,8 +284,29 @@ int main(int argc,char** argv){
                 };
                 const auto before=contents();
                 auto worn=retained->wornPartNames();
+                auto checkSpawns=[&]{
+                    const auto& ids=owner.hand.wornSpawnPoints;
+                    demand(ids.size()==retained->wornSpawns().size(),"Worn SpawnPoint count changed");
+                    std::vector<std::string> choices;
+                    for(auto i:ids){
+                        const auto& catalog=w.spawnCatalog();
+                        const auto& p=catalog.points.at(i);
+                        const auto& group=catalog.groups.at(p.group);
+                        demand(p.active&&p.carrier==owner.player.id&&p.kitOwner==serial,"Wrong worn SpawnPoint owner");
+                        demand(std::count(group.points.begin(),group.points.end(),i)==1,"Duplicate worn SpawnPoint");
+                        auto world=w.spawnWorld(p);
+                        const auto expected=originalMatrixMultiply(p.authoredWorld,actor.state().object.worldTransform());
+                        demand(simd_distance_squared(world.columns[3].xyz,expected.columns[3].xyz)<.0001f,"Stale worn SpawnPoint");
+                        choices.push_back(p.name);
+                    }
+                    return choices;
+                };
+                const auto points=checkSpawns();
+                const auto poolSize=w.spawnCatalog().points.size();
                 auto selected=retained->itemName();
                 w.dropSoldierKit(false);
+                demand(owner.hand.wornSpawnPoints.empty(),"Dropped Kit kept its SpawnPoints");
+                for(const auto& p:w.spawnCatalog().points)demand(p.kitOwner!=serial,"Dropped Kit still owns a SpawnPoint");
                 auto drops=w.droppedSoldierKits();
                 demand(drops.size()==1&&drops.front().identity==serial,"No dropped Kit");
                 actor.state().object.setPhysicsPosition(drops.front().world.columns[3].xyz);
@@ -237,6 +324,7 @@ int main(int argc,char** argv){
                 w.pickupIndependentItem(owner);
                 demand(owner.hand.kitOwner==serial&&w.soldierInventory()==retained,"Pickup did not return the dropped instance");
                 demand(retained->wornPartNames()==worn,"Pickup changed wearable variant");
+                demand(checkSpawns()==points&&w.spawnCatalog().points.size()==poolSize,"Pickup rerolled or leaked SpawnPoints");
                 demand(contents()==before,"Lost or recreated item after pickup");
                 demand(w.droppedSoldierKits().empty(),"Duplicate Kit after pickup");
                 if(waterTest&&swimming&&!retained->selectedItem()){

@@ -312,7 +312,7 @@ SkinnedMesh::SkinnedMesh(const Mesh& source,TrackSkin definition,const SkeletalP
     auto& skin=prepared->skin;
     auto& matches=prepared->matches;matches=matchTrackSkin(mesh,skin);
     for(auto& v:skin.vertices)for(auto& influence:v.influences) {
-        int mapped=pose.find(skin.boneNames.at(influence.bone));demand(mapped>=0,"Skin bone missing from skeleton");influence.bone=uint16_t(mapped);
+        int mapped=pose.find(skin.boneNames.at(influence.bone));if(mapped<0)throw std::runtime_error("Skin bone missing from skeleton: "+skin.boneNames.at(influence.bone));influence.bone=uint16_t(mapped);
     }
     for(const auto& part:matches)for(int m:part){if(m<0)++unmatchedVertices;else ++matchedVertices;}
     binding_=std::move(prepared);

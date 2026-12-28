@@ -3,17 +3,15 @@
 #include "binary.hpp"
 #include "level_object_scripts.hpp"
 namespace bf {
-std::vector<AiStartupDiagnostic> loadAiObjectDeclarations(Vfs& assets,AiTemplateRegistry& objects,AiWeaponTemplateRegistry* weapons){
+std::vector<AiStartupDiagnostic> loadAiObjectDeclarations(Vfs& assets,AiTemplateRegistry& objects,AiWeaponTemplateRegistry* weapons,
+        const std::vector<AiStartupCommand>& roundTemplates){
     std::vector<AiObjectConEntry> files;
     for(const auto& path:assets.names()){
         if(path.rfind("objects/",0)==0&&path.find("/ai/")!=std::string::npos)files.push_back({path,true});
     }
     struct PendingPlugin {std::string owner,name;AiDeclarationSource source;};
     std::vector<PendingPlugin> deferred;
-    AiStartupConsole console([&](const std::string& file)->std::optional<std::string>{
-        if(!assets.contains(file))return {};
-        return assets.text(file);
-    },[&](const AiStartupCommand& command)->AiStartupCommandResult{
+    auto apply=[&](const AiStartupCommand& command)->AiStartupCommandResult{
         const auto name=canonical(command.name);
         AiDeclarationSource source{command.source.file,command.source.line};
         AiCommandResult result;
@@ -27,13 +25,25 @@ std::vector<AiStartupDiagnostic> loadAiObjectDeclarations(Vfs& assets,AiTemplate
             return {AiStartupCommandStatus::Applied,{}};
         }
         return {AiStartupCommandStatus::Rejected,result.diagnostic};
-    });
+    };
+    AiStartupConsole console([&](const std::string& file)->std::optional<std::string>{
+        if(!assets.contains(file))return {};
+        return assets.text(file);
+    },apply);
     console.projectCommand=[](const std::string& key){return key.rfind("aitemplate",0)==0||key.rfind("weapontemplate.",0)==0;};
     console.relativePaths=true;console.constant=originalAiStartupConstant;
     console.readProperty=[&](const std::string& key){return assets.levelScriptMode.readProperty(key);};
     runLevelObjectScripts(assets,assets.levelPrefix(),console);
     for(const auto& file:originalAiObjectConOrder("",files,true))
         demand(console.run({file}),("Cannot read AI declarations in "+file).c_str());
+    runLevelStaticObjects(assets,assets.levelPrefix(),console);
+    // Run the mode's overrides after all base templates have been declared.
+    // Never scan inactive modes or execute gameplay scripts a second time.
+    for(const auto& command:roundTemplates){
+        auto result=apply(command);
+        if(result.status!=AiStartupCommandStatus::Applied)
+            console.diagnostics.push_back({command.source,std::move(result.diagnostic),true});
+    }
     // A package can reference a plugin declared in a later vehicle file.
     // Fill unresolved slots only. Retain explicit overrides and the active
     // template for any caller that continues executing the startup console.

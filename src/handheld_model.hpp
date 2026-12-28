@@ -15,7 +15,10 @@ struct HandheldVisualNode {
 struct HandheldVisualDefinition {
     std::string name;
     std::vector<HandheldVisualNode> nodes;
-    struct Variant {size_t node;std::string key;std::vector<HandheldVisualNode> alternatives;};
+    // Preorder ranges keep each complete branch (including its LOD and
+    // animation nodes) immutable. Selection changes visibility, never meshes.
+    struct Branch {std::string name;size_t first,end;};
+    struct Variant {std::string key;std::vector<Branch> alternatives;};
     std::vector<Variant> variants;
     std::vector<std::string> unresolved;
     // Bounded ordered model projection; runtime effects remain owned by their
@@ -33,7 +36,9 @@ class HandheldModel {
     };
     std::map<size_t,Skeleton> skeletons;
     std::map<std::string,BoneAnimation> clips;
-    std::map<std::string,Mesh> variantMeshes;
+    std::vector<uint8_t> enabled;
+    void selectBranches(const std::map<std::string,std::string>*);
+    bool active(size_t n)const{return enabled.empty()||enabled[n];}
     size_t commandNode=0;
     const BoneAnimation& clip(const AnimationClip&);
     void sample(size_t);
@@ -46,7 +51,6 @@ public:
     // Preload never consumes Bundle's construction ordinal. Bind the exact
     // choice retained by the actual HandFireArms, including dropped Kit reuse.
     void selectChildVariants(const std::map<std::string,std::string>&);
-    const auto& childVariantMeshes()const{return variantMeshes;}
     void reset();
     // c54c8: the main root forwards to its first child's first child. A changed
     // state performs the original immediate zero-time visual update.

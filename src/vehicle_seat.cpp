@@ -293,7 +293,8 @@ VehicleExit VehicleExit::load(const VehicleNode& n) {
     }
     e.restricted=n.properties.count("hasrestrictedexit")&&n.scalar("hasrestrictedexit")==1;
     e.speedModifier=n.properties.count("exitspeedmod")?n.scalar("exitspeedmod"):1;
-    demand(!n.properties.count("altsoldierexitposition"),"Authored alternate exit not connected");
+    if(const auto it=n.properties.find("altsoldierexitposition");it!=n.properties.end())
+        e.alternatePosition=originalConsoleVector3(it->second);
     return e;
 }
 std::optional<M4> VehicleExit::resolve(M4 owner,const std::function<bool(V3,V3)>& blocked) const {
@@ -302,6 +303,11 @@ std::optional<M4> VehicleExit::resolve(M4 owner,const std::function<bool(V3,V3)>
     demand(bool(blocked),"Restricted exit requires world line query");
     auto probe=position;probe.y=float(double(probe.y)+.5);
     if(!blocked(owner.columns[3].xyz,exit(probe).columns[3].xyz))return exit(position);
+    if(alternatePosition){
+        probe=*alternatePosition;probe.y+=.5f;
+        if(blocked(owner.columns[3].xyz,exit(probe).columns[3].xyz))return {};
+        return exit(*alternatePosition);
+    }
     probe.x=-probe.x;
     if(blocked(owner.columns[3].xyz,exit(probe).columns[3].xyz))return {};
     return exit(probe);

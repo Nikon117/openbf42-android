@@ -77,6 +77,7 @@ struct FrontMovie::Impl {
 FrontMovie::FrontMovie()=default;
 FrontMovie::~FrontMovie()=default;
 double FrontMovie::duration()const{return impl_?double(impl_->count)/impl_->fps:0;}
+double FrontMovie::frameInterval()const{return impl_?1./impl_->fps:0;}
 bool FrontMovie::hasAudio()const{return impl_&&impl_->tracks!=0;}
 void FrontMovie::close(){impl_.reset();error_.clear();}
 bool FrontMovie::open(const std::filesystem::path& path) {

@@ -11,12 +11,35 @@ void ObjectIdentityRegistry::constructIdentity(ObjectIdentityEntry& entry){
 }
 void ObjectIdentityRegistry::registerObject(const ObjectIdentityEntry& entry){
     demand(entry.object,"Missing object registration pointer");
-    registered_[entry.id]=entry.object; // Assignment, not unique insertion.
+    // Explicit registration can reassign an ID. Keep both lookup directions
+    // consistent even when the same pointer also has another registration.
+    auto [record,fresh]=registered_.try_emplace(entry.id,entry.object);
+    if(!fresh&&record->second==entry.object)return;
+    try{idsByObject_.emplace(entry.object,entry.id);}
+    catch(...){if(fresh)registered_.erase(record);throw;}
+    if(!fresh){
+        forgetId(record->second,entry.id);
+        record->second=entry.object;
+    }
+}
+void ObjectIdentityRegistry::forgetId(const ObjectNode* object,uint32_t id) noexcept{
+    auto [it,end]=idsByObject_.equal_range(object);
+    for(;it!=end;++it)if(it->second==id){idsByObject_.erase(it);return;}
+}
+std::optional<uint32_t> ObjectIdentityRegistry::registeredId(const ObjectNode& object) const noexcept{
+    auto [it,end]=idsByObject_.equal_range(&object);
+    std::optional<uint32_t> id;
+    for(;it!=end;++it)if(!id||it->second<*id)id=it->second;
+    return id;
 }
 void ObjectIdentityRegistry::unregisterObject(const ObjectIdentityEntry& entry){
     demand(entry.object,"Missing object unregistration pointer");
     for(auto*& object:queued_)if(object==entry.object)object=nullptr;
-    registered_.erase(entry.id); // No pointer-equality check in retail.
+    // Retail erases by ID even if the binding changed after construction.
+    if(auto it=registered_.find(entry.id);it!=registered_.end()){
+        forgetId(it->second,entry.id);
+        registered_.erase(it);
+    }
 }
 void ObjectIdentityRegistry::refreshGridObject(ObjectNode& object){queued_.push_back(&object);}
 void ObjectIdentityRegistry::addObjectToPrecache(const ObjectTemplateDeclaration* definition){
@@ -50,7 +73,7 @@ uint32_t ObjectIdentityRegistry::lastAllocated() const noexcept{return lastAlloc
 void ObjectIdentityRegistry::resetIdsAfterWorldDeletion(){
     demand(supplyDepots_.empty(),"Object ID reset before original supply depots were removed");
     demand(spawners_.empty(),"Object ID reset before original spawners were removed");
-    demand(registered_.empty(),"Object ID reset before original world objects were destroyed");
+    demand(registered_.empty()&&idsByObject_.empty(),"Object ID reset before original world objects were destroyed");
     for(auto* object:queued_)demand(!object,"Object ID reset before queued objects were unregistered");
     lastAllocated_=0;
     controlPointIds_.clear();

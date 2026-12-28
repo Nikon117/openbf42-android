@@ -13,9 +13,10 @@ final class BinkMusic implements Runnable {
     private static native int readTrack(long handle,float[] pcm);
     private static native void closeTrack(long handle);
     private final String path;
+    private final boolean loop;
     private volatile boolean stopped,enabled;
-    BinkMusic(String path,boolean enabled){
-        this.path=path;this.enabled=enabled;
+    BinkMusic(String path,boolean enabled,boolean loop){
+        this.path=path;this.enabled=enabled;this.loop=loop;
         new Thread(this,"OpenBF42-BinkMusic").start();
     }
     synchronized void enable(boolean play){enabled=play;notifyAll();}
@@ -74,6 +75,7 @@ final class BinkMusic implements Runnable {
                         }
                     }
                 }finally{closeTrack(handle);}
+                if(!loop)break;
             }
         }catch(Exception e){if(!stopped)Log.w("OpenBF42","Bink music "+path,e);}
         finally{if(out!=null)out.release();}

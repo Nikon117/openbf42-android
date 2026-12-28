@@ -16,6 +16,8 @@ struct FrontLevel {
     // The menu binds loadPicture verbatim. A level archive may supply the
     // decoded preview under a different path or extension.
     std::string levelLoadPictureAsset;
+    // An explicit empty filename mutes the loading track for this map.
+    std::optional<std::string> loadMusic;
     std::array<bool,3> available{};
     std::array<std::optional<unsigned>,3> playerLimit;
     std::array<std::string,3> briefing,objectives;

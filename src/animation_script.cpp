@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "animation_script.hpp"
+#include "level_object_scripts.hpp"
 #include "animation_script_syntax.hpp"
 #include "binary.hpp"
 #include "vehicle_turret.hpp"
@@ -210,10 +211,10 @@ AnimationScriptProfile AnimationScriptBuilder::finish(){
     }
     out.definitions.validate();return std::move(out);
 }
-AnimationScriptProfile loadAnimationScript(
+static void readAnimationScript(AnimationScriptBuilder& builder,
     const std::function<std::optional<std::string>(const std::string&)>& read,
     const std::function<bool(const std::string&)>& clipExists,const std::string& root) {
-    AnimationScriptBuilder builder;auto& out=builder.profile;std::set<std::string> stack;
+    auto& out=builder.profile;std::set<std::string> stack;
     std::function<void(const std::string&,const std::vector<std::string>&)> visit;
     visit=[&](const std::string& path,const std::vector<std::string>& args) {
         demand(stack.size()<32&&stack.insert(path).second,"Recursive animation script");
@@ -252,13 +253,50 @@ AnimationScriptProfile loadAnimationScript(
         }
         demand(!block,"Unclosed animation comment");stack.erase(path);
     };
-    visit(canonical(root),{});return builder.finish();
+    visit(canonical(root),{});
 }
-AnimationScriptProfile loadArmedAnimations(Vfs& v){
-    // The body/seat/face consumers now accept the complete authored state set.
-    // Restricted historical movement projections keep their separate loaders.
-    return loadAnimationScript([&](const auto& path)->std::optional<std::string>{
+AnimationScriptProfile loadAnimationScript(
+    const std::function<std::optional<std::string>(const std::string&)>& read,
+    const std::function<bool(const std::string&)>& clipExists,const std::string& root) {
+    AnimationScriptBuilder builder;
+    readAnimationScript(builder,read,clipExists,root);
+    return builder.finish();
+}
+AnimationScriptProfile loadArmedAnimations(Vfs& v,const std::string& modeScript){
+    AnimationScriptBuilder builder;
+    auto read=[&](const std::string& path)->std::optional<std::string>{
         if(!v.contains(path))return {};return v.text(path);
-    },[&](const auto& path){return v.contains(path);},"animations/animationstates.con");
+    };
+    auto exists=[&](const std::string& path){return v.contains(path);};
+    readAnimationScript(builder,read,exists,"animations/animationstates.con");
+    // Mode scripts can add states, clips and transitions of their own. Append
+    // only the executed commands, before resolving edges and freezing the index.
+    const auto& prefix=v.levelPrefix();
+    if(!prefix.empty()&&!modeScript.empty()){
+        AiStartupConsole console(read,[&](const AiStartupCommand& command){
+            const auto key=canonical(command.name);
+            std::vector<std::string> words{key};
+            words.insert(words.end(),command.args.begin(),command.args.end());
+            if(key=="animationstatemachine.addanimation"&&words.size()>1&&!words[1].empty())
+                words[1]=resolveLevelFile(v,prefix,words[1]);
+            const auto where=command.source.file+":"+std::to_string(command.source.line);
+            try{builder.execute(words,where,exists);}
+            catch(const std::exception& e){throw std::runtime_error(where+": "+e.what());}
+            return AiStartupCommandResult{AiStartupCommandStatus::Applied,{}};
+        });
+        console.relativePaths=true;
+        console.readProperty=[&](const std::string& name){return v.levelScriptMode.readProperty(name);};
+        console.constant=[](const std::string& name)->std::optional<std::string>{
+            if(auto v=originalAnimationConsoleConstant(name))return std::to_string(*v);
+            return originalAiStartupConstant(name);
+        };
+        console.retainExternalConstantNames=true;
+        console.projectCommand=[](const std::string& key){return key.rfind("animationstatemachine.",0)==0;};
+        runLevelObjectScripts(v,prefix,console);
+        runLevelStaticObjects(v,prefix,console);
+        const auto mode=originalArchivePath(prefix+"/"+modeScript);
+        if(v.contains(mode))console.run({mode,{"host"}});
+    }
+    return builder.finish();
 }
 }

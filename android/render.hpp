@@ -23,17 +23,26 @@ struct Display {
     ~Display();
 };
 class Renderer {
+    using LightRect=std::array<float,4>; // UV offset and scale in the level atlas.
+    static constexpr LightRect bakedRect{0,0,1,1};
+    static constexpr LightRect noLightRect{0,0,0,-1};
     struct Batch {
         GLuint v=0,i=0,tex=0,vao=0;
         GLsizei count=0;
         unsigned start=0;
         V3 center{};
         float radius=0,cutoff=-1;
+        bool uv2=false;
         bool lit=true,blend=false,twoSided=true,depthWrite=true,additive=false,wide=false,volume=false;
     };
     Match& m;
     GLuint program,white,detail,streamV,streamI,spriteQuads;
+    GLuint objectLightmaps=0;
+    GLint lightRectUniform=-1,sceneRects=-1;
+    LightRect previousLightRect=noLightRect;
+    std::map<std::string,LightRect> buildLightmaps();
     GLint model,view,projection,mode,fogRange,fogColor,light,right,up,clock,waterTint,cloudUV;
+    GLint poseRange=-1;
     WorldFog fog;
     V2 frameFog{};
     GLint sceneFog=-1,actorFog=-1;
@@ -55,16 +64,39 @@ class Renderer {
         std::vector<uint32_t> source,visibleIndices;
         bool changed=true;
     };
+    struct ScriptedVisual {
+        std::unique_ptr<ScriptedBundlePlayer> player;
+        uint32_t activation=0,firstTick=0;
+        uint64_t lastFrame=0;
+    };
+    // The source address distinguishes an LOD, effect or alternate wreck
+    // subtree. Identical models on different live objects keep separate clocks.
+    std::map<std::tuple<unsigned,uint64_t,const void*>,ScriptedVisual> scripted;
+    struct SceneryAnimation {
+        const ScriptedBundlePlayer::Properties* binding;
+        size_t instances=0;
+        std::unique_ptr<ScriptedBundlePlayer> prototype;
+        std::vector<ScriptedVisual> prepared;
+    };
+    std::vector<SceneryAnimation> sceneryAnimations;
+    uint64_t visualFrame=0;
+    const Mesh* scriptPose(unsigned channel,uint64_t owner,const void* source,
+        const Mesh& base,const std::string& skin,const ScriptedBundlePlayer::Properties* binding,
+        uint32_t activation,std::optional<uint32_t> age,SceneryAnimation* group=nullptr,size_t placement=0);
     struct Scenery {
         const Mesh* mesh=nullptr;
+        const Mesh* animated=nullptr;
         V3 center{};
         float radius=0;
         bool visible=false,merged=false,alpha=false;
-        size_t page=0,group=0;
+        size_t page=0,group=0,animation=0,placement=0,firstPart=0;
+        unsigned run=1,firstVertex=0,poseVertices=0;
+        LightRect lightRect{};
     };
     struct SceneGroup {
         const Mesh* mesh=nullptr;
         std::vector<M4> poses;
+        std::vector<LightRect> lightRects;
     };
     std::vector<SceneGroup> repeated;
     GLuint sceneProgram=0;
@@ -80,9 +112,16 @@ class Renderer {
     } vehicleRun;
     bool vehicleInstancing=true,instanceMatrices=false;
     void flushVehicleRun();
-    void drawSingle(const Batch&,const M4&,int,float,const M4* instances=nullptr,GLsizei count=1);
+    void drawSingle(const Batch&,const M4&,int,float,const LightRect& rect,const M4* instances=nullptr,
+        GLsizei count=1,unsigned firstVertex=0,unsigned poseVertices=0);
     std::vector<Page> pages;
     std::vector<Scenery> scenery;
+    // Animated parts keep their own model transforms and lightmap rectangles.
+    // A page spans both the solid pass and the later transparent pass.
+    struct StreamPage { GLuint vertices=0,indices=0; };
+    std::vector<StreamPage> sceneryStreams;
+    std::vector<Batch> sceneryParts;
+    std::vector<size_t> individualScenery;
     std::vector<uint8_t> sceneVisibility;
     bool wideIndices=false;
     GLuint lastV=0,lastI=0,lastTex=0;
@@ -101,11 +140,16 @@ class Renderer {
     bool prepareTarget(int w,int h,float dt);
     void presentTarget(int w,int h);
     std::map<std::string,GLuint> textures;
+    struct VideoTextures;
+    std::unique_ptr<VideoTextures> videos;
+    void bindMaterialTexture(GLuint);
     std::unordered_map<const MeshPart*,Batch> cached;
     bool vehicleArrays=false;
     GLuint boundVehicleArray=0;
     void bindVehicleArray(GLuint);
-    void packVertices(const MeshPart&);
+    Batch meshMaterial(const MeshPart&,GLuint tex=0);
+    void packVertices(const MeshPart&,size_t base=0);
+    void packIndices(const MeshPart&,size_t base=0);
     struct BeltCache {
         const VehicleTrackMesh* source=nullptr;
         uint64_t pose=0,vertices=0;
@@ -123,6 +167,7 @@ class Renderer {
     struct VehiclePlan {
         const VehicleModel* source=nullptr;
         const VehicleModel* rig=nullptr;
+        uint32_t firstTick=0;
         std::vector<VehicleDrawNode> nodes;
         std::vector<BeltCache> belts;
         std::vector<size_t> wrecks,omitted;
@@ -140,6 +185,8 @@ class Renderer {
     const Mesh* findVehicleMesh(const std::string&) const;
     void prepareBelt(BeltCache&);
     std::vector<std::unique_ptr<ConquestFlagModel>> flags;
+    struct CaptureModels {std::unique_ptr<ConquestFlagModel> base,flag;};
+    std::vector<CaptureModels> captureModels;
     std::map<std::string,std::unique_ptr<SoldierKitVisualModel>> worn;
     std::map<std::string,std::unique_ptr<HandheldModel>> botItems;
     struct InstanceBatch {Batch batch;bool skinned=false;std::vector<GLint> roots;GLuint vao=0;};
@@ -231,17 +278,24 @@ class Renderer {
     GLuint texture(const std::string&,size_t* budget=nullptr);
     Batch upload(const MeshPart&,bool dynamic,GLuint tex=0);
     bool visible(V3,float)const;
-    void draw(const Batch&,const M4&,int kind=0,float fadeInverseSquared=0);
+    void draw(const Batch&,const M4&,int kind=0,float fadeInverseSquared=0,const LightRect& rect=bakedRect);
     void mesh(const Mesh&,M4,V3 scale={1,1,1},bool dynamic=false,int kind=0,const std::vector<Batch>* prepared=nullptr);
     void buildGround();
     void vehicles(int height);
     void people();
     std::map<uint64_t,V3> engineOrigins;
     void fillEngineStreams(std::vector<ParticleSprite>&);
+    struct MuzzleProfile {
+        const Mesh* mesh=nullptr;
+        V3 point{},axis{};
+        float radius=0;
+    } muzzleProfile;
+    float muzzleScale(const ParticleMeshVisual&,const GeometryBounds&,float lensScale);
     void particlePass(float aspect,int viewportHeight);
     void firstPerson();
 public:
     Renderer(Match&,const Progress&);
+    ~Renderer();
     unsigned terrainCalls=0,terrainCells=0;
     unsigned panelDraws=0,panelSides=0,panelMasks=0;
     bool hasActorGpu()const{return actorProgram!=0;}

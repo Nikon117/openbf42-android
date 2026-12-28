@@ -2,6 +2,8 @@
 #include "audio.hpp"
 #include "front.hpp"
 #include "game_ui.hpp"
+#include <atomic>
+#include <future>
 #include <jni.h>
 #include <android/native_window_jni.h>
 namespace mobile {
@@ -29,9 +31,20 @@ struct Client {
     std::optional<ParkRequest> requestedPark;
     std::optional<size_t> boardOnSpawn;
     std::string mediaKey,levelMusic;
+    std::filesystem::path introMovie;
+    double introAge=0;
     void syncMusic(JNIEnv* env,jobject owner,bool loading=false){
         std::string name;
-        if(loading||(!playing&&front.page==Page::Loading))name=front.mod.mod().music[1];
+        if(!introMovie.empty()){
+            if(paint&&paint->introHasAudio())name=introMovie.string();
+        }
+        else if(loading||(!playing&&front.page==Page::Loading)){
+            name=front.mod.mod().music[1];
+            if(front.selected<front.levels.size()){
+                const auto& track=front.levels[front.selected].loadMusic;
+                if(track)name=*track;
+            }
+        }
         else if(!playing)name=front.mod.mod().music[0];
         else if(game&&game->world->conquestState()&&!game->world->conquestState()->playing()){
             auto winner=game->world->conquestState()->winner();
@@ -39,11 +52,11 @@ struct Client {
         }else name=levelMusic;
         auto key=front.mod.mod().id+"\n"+name;
         if(mediaKey==key)return;
-        auto path=modMedia(front.mod,name,false);
+        auto path=introMovie.empty()?modMedia(front.mod,name,MediaUse::Music):std::filesystem::path(name);
         LOGI("Music %s %s -> %s",front.mod.mod().id.c_str(),name.c_str(),path.c_str());
-        auto method=env->GetMethodID(env->GetObjectClass(owner),"onMusic","(Ljava/lang/String;)V");
+        auto method=env->GetMethodID(env->GetObjectClass(owner),"onMusic","(Ljava/lang/String;Z)V");
         auto value=env->NewStringUTF(path.c_str());
-        env->CallVoidMethod(owner,method,value);
+        env->CallVoidMethod(owner,method,value,introMovie.empty()?JNI_TRUE:JNI_FALSE);
         env->DeleteLocalRef(value);
         mediaKey=std::move(key);
     }
@@ -193,8 +206,37 @@ struct Client {
                 page=front.mod;
                 page->trainingPage=park->page;
             }
-            game=std::make_unique<Match>(l.archive,front.team,park?park->kit:1,count,meter,&match,page?&*page:&front.mod,
-                std::array<uint32_t,2>{uint32_t(display->w),uint32_t(display->h)});
+            const auto dimensions=std::array<uint32_t,2>{uint32_t(display->w),uint32_t(display->h)};
+            const auto archive=l.archive;
+            const auto team=front.team;
+            const auto kit=park?park->kit:1;
+            const auto& mod=page?*page:front.mod;
+            auto create=[&](const Progress& report){
+                return std::make_unique<Match>(archive,team,kit,count,report,&match,&mod,dimensions);
+            };
+            if(front.dirty)front.refresh(nullptr);
+            const bool animated=!front.layout.movies.empty()||
+                std::any_of(front.layout.draws.begin(),front.layout.draws.end(),[](const auto& d){
+                    return d.texture.size()>=4&&canonical(d.texture.substr(d.texture.size()-4))==".bik";
+                });
+            if(animated){
+                // Only the CPU-side match is built off-thread. Its archives are
+                // separate from the menu's. The EGL owner presents the video
+                // and consumes progress until the complete match is published.
+                menuFrame();
+                std::atomic<int> stage{0};
+                auto pending=std::async(std::launch::async,[&]{
+                    return create([&](int value){stage.store(value,std::memory_order_relaxed);});
+                });
+                int shown=0;
+                while(pending.wait_for(std::chrono::milliseconds(22))!=std::future_status::ready){
+                    const int current=stage.load(std::memory_order_relaxed);
+                    if(current!=shown){shown=current;meter(shown);}
+                    else menuFrame();
+                }
+                game=pending.get();
+                if(stage.load()!=shown)meter(stage.load());
+            }else game=create(meter);
             if(park){
                 const auto& bays=game->world->parkBays();
                 auto at=std::find_if(bays.begin(),bays.end(),[&](const auto& b){return b.code==park->code;});
@@ -233,6 +275,10 @@ struct Client {
     }
     void input(int type,float x,float y){
         if(!paint)return;
+        if(!introMovie.empty()){
+            if(type==1||type==3)introMovie.clear();
+            return;
+        }
         if(type==3){
             if(playing&&ui->responses.wheel.open)ui->responses.wheel.open=false;
             else if(playing)menu();else front.back();
@@ -275,6 +321,24 @@ struct Client {
         }
         if(front.load)start(int(io[12]));
         if(!playing){
+            // A direct PC folder contains Bink, while older bundled installs
+            // can still use the converted MP4 through Android's VideoView.
+            if(front.intro){
+                auto path=modIntro(front.mod);
+                if(!path.empty()){
+                    introMovie=std::move(path);front.intro=false;introAge=0;
+                    last=Clock::now();front.input({},0);
+                }
+            }
+            if(!introMovie.empty()){
+                auto now=Clock::now();
+                introAge+=std::min(.2,std::chrono::duration<double>(now-last).count());
+                last=now;
+                if(paint->intro(front.files,introMovie,introAge)){
+                    swap();return;
+                }
+                introMovie.clear();
+            }
             try{menuFrame();}
             catch(...){if(front.page==Page::Loading)front.back();else front.go(Page::Home);throw;}
             return;

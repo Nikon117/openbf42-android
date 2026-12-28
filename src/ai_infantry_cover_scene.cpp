@@ -3,6 +3,7 @@
 #include "ai_cover_information.hpp"
 #include "ai_object_physical.hpp"
 #include "scenery_geometry.hpp"
+#include "scenery_collision.hpp"
 #include "collision_transform.hpp"
 #include "vehicle_damage.hpp"
 #include <set>
@@ -116,18 +117,13 @@ void AiInfantryCoverScene::load(Vfs& assets,const Scene& scene,const SceneAiHier
         auto& n=p.nodes.at(instance.sceneObject);const auto& mesh=scene.meshes.at(instance.mesh);
         auto& selection=p.selections[instance.mesh];
         const bool standard=instance.mesh.rfind("standardmesh/",0)==0;
-        const auto kind=standard?MeshCollisionBinding::Kind::Standard:MeshCollisionBinding::Kind::Tree;
-        n.mesh=std::make_unique<MeshCollisionBinding>(mesh.collisionLods,selection,kind);
-        if(standard)n.mesh->standardScale=instance.meshScale;
-        else n.mesh->treeWorld=treeCollisionTransform(n.source->world,instance.meshScale);
-        n.mesh->geometry.queryScale=[scale=instance.meshScale]()->std::optional<V3>{return scale;};
+        n.mesh=bindSceneryCollision(mesh,selection,instance.meshScale);
         auto declaration=std::make_shared<SceneryGeometryTemplate>();
         declaration->geometryClass=standard?SceneryGeometryClass::StandardMesh:SceneryGeometryClass::TreeMesh;
         declaration->file=scene.authoredMeshFiles.at(instance.mesh);
         declaration->scale=instance.meshTemplateScale;
         n.geometryInstance=std::make_unique<StandardMeshInstance>(declaration,mesh.bounds);
         n.geometryInstance->setScale(instance.meshScale);
-        n.mesh->geometry.radius=[&n]{return n.geometryInstance->radius();};
         p.geometry.bind(n.mesh->geometry,n.geometryInstance->aiOperations());
         if(standard){
             auto [it,fresh]=portalData.try_emplace(instance.mesh);

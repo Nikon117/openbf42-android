@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "conquest.hpp"
 #include "ai_startup.hpp"
+#include "object_game_context.hpp"
 #include "level_object_scripts.hpp"
 #include "console_vector.hpp"
 #include "console_arguments.hpp"
@@ -150,7 +151,103 @@ ConquestCatalog ConquestCatalogBuilder::finish(bool requireTicketSettings){
         "Conquest projection requires authored ticket totals/rates for both teams");
     return std::move(catalog_);
 }
+namespace {
+bool rosterCommand(const std::string& key){
+    return key=="game.setkit"||key=="game.setteamskin"||key=="game.setbeforespawncameraposition";
+}
+// Some older side-specific runners still name a flat SinglePlayer layout
+// after the map moved its flags and vehicles into variants. Only complete
+// an otherwise empty roster and objective set when ALL four attempted reads
+// failed, including their mounted dependencies. Keep the single-player
+// settings, spawns, AI startup, team arguments and reinforcement timing.
+std::vector<AiStartupInvocation> singlePlayerSupplements(
+        Vfs& v,const std::string& prefix,const AiStartupConsole& selected){
+    const auto dir=prefix+"singleplayer/";
+    std::set<std::string> missing{"controlpointtemplates.con","controlpoints.con","objectspawntemplates.con","objectspawns.con"};
+    for(const auto& name:missing){
+        if(v.modeSources.count(name)||v.contains(dir+name))return {};
+        if(std::none_of(selected.diagnostics.begin(),selected.diagnostics.end(),[&](const auto& d){
+            return d.originalError&&!d.source.line&&originalArchivePath(d.source.file)==dir+name;
+        }))return {};
+    }
+    if(!v.contains(dir+"kits.con")||!v.contains(prefix+"coop.con"))return {};
+
+    // Only inspect the co-op runner's control flow. Do not apply its game
+    // settings or initialize AI a second time. The mounted session retains
+    // its actual role and properties throughout this lookup.
+    AiStartupConsole probe([&](const std::string& file)->std::optional<std::string>{
+        const auto path=originalArchivePath(file);
+        if(path==prefix+"ai.con")return std::string{};
+        if(!v.contains(path))return {};
+        return v.text(path);
+    },[](const AiStartupCommand&){return AiStartupCommandResult{AiStartupCommandStatus::Applied,{}};});
+    probe.projectCommand=[](const std::string&){return false;};
+    probe.relativePaths=true;probe.constant=originalAiStartupConstant;probe.readProperty=selected.readProperty;
+    loadLevelScriptDefaults(v,probe);
+    probe.run({"bf1942/game/init.con"});
+    probe.run({prefix+"init.con"});
+    const auto start=probe.opened.size();
+    if(!probe.run({prefix+"coop.con",{"host"}}))return {};
+    for(const auto& d:probe.diagnostics)if(!d.originalError)return {};
+
+    missing.insert("kits.con");
+    std::vector<AiStartupInvocation> extra;
+    for(size_t i=start;i<probe.opened.size();++i){
+        const auto& source=probe.opened[i];
+        const auto path=originalArchivePath(source.file);
+        if(path.rfind(dir,0)!=0)continue;
+        const auto name=std::filesystem::path(path).filename().string();
+        if(!missing.erase(name))continue;
+        if(std::any_of(selected.opened.begin(),selected.opened.end(),[&](const auto& existing){
+            return originalArchivePath(existing.file)==path;
+        }))return {};
+        extra.push_back(source);
+    }
+    if(!missing.empty())return {};
+    return extra;
+}
+struct RosterBuilder {
+    ObjectGameContext game;
+    std::map<int,simd::float3> cameras;
+
+    AiStartupCommandResult apply(const AiStartupCommand& command){
+        if(canonical(command.name)!="game.setbeforespawncameraposition")return game.dispatch(command);
+        // A missing team rejects just this statement. The spawn catalogue
+        // derives a view from that team's spawn point if it has no camera.
+        if(command.args.size()!=2)throw OriginalConsoleError("Game.setBeforeSpawnCameraPosition expects a team and a position");
+        cameras[number<int>(command.args[0])]=originalConsoleVector3(command.args[1]);
+        return {AiStartupCommandStatus::Applied,{}};
+    }
+    std::shared_ptr<const LevelSoldierRoster> finish(){
+        auto roster=std::make_shared<LevelSoldierRoster>();
+        roster->skins=game.teamSkins();
+        // Win32 0x40ED70 stores team * 256 + slot. Like the team skin
+        // setter (0x40ECF0), 0x40E6C0 keeps the first registered value.
+        for(const auto& [id,name]:game.kitTemplates())
+            roster->kits.emplace(std::make_pair(id>>8,id&255),name);
+        roster->cameras=std::move(cameras);
+        return roster;
+    }
+};
+}
+std::shared_ptr<const LevelSoldierRoster> LevelSoldierRoster::loadInit(Vfs& v,const std::string& prefix){
+    RosterBuilder roster;
+    AiStartupConsole console([&](const std::string& name)->std::optional<std::string>{
+        const auto path=originalArchivePath(name);
+        if(!v.contains(path))return {};
+        return v.text(path);
+    },[&](const AiStartupCommand& command){return roster.apply(command);});
+    console.relativePaths=true;
+    console.constant=originalAiStartupConstant;
+    console.readProperty=[&](const std::string& key){return v.levelScriptMode.readProperty(key);};
+    console.projectCommand=rosterCommand;
+    runLevelObjectScripts(v,prefix,console);
+    for(const auto& d:console.diagnostics)if(!d.originalError)
+        throw std::runtime_error(d.source.file+":"+std::to_string(d.source.line)+": "+d.message);
+    return roster.finish();
+}
 static ConquestCatalog loadModeCatalog(Vfs& v,const std::string& levelPrefix,const std::string& modeScript,bool hosting=true){
+    RosterBuilder roster;
     ConquestCatalogBuilder builder;auto prefix=canonical(levelPrefix);if(!prefix.empty()&&prefix.back()!='/')prefix+='/';
     std::optional<size_t> object;
     AiStartupConsole console([&](const std::string& name)->std::optional<std::string>{
@@ -160,14 +257,16 @@ static ConquestCatalog loadModeCatalog(Vfs& v,const std::string& levelPrefix,con
         if(!v.contains(path))return {};
         return v.text(path);
     },[&](const AiStartupCommand& command){
-        builder.observe(originalArchivePath(command.source.file),command.source.line,canonical(command.name),command.args,object);
+        const auto key=canonical(command.name);
+        if(rosterCommand(key))return roster.apply(command);
+        builder.observe(originalArchivePath(command.source.file),command.source.line,key,command.args,object);
         return AiStartupCommandResult{AiStartupCommandStatus::Applied,{}};
     });
     console.relativePaths=true;
     console.constant=originalAiStartupConstant;
     console.readProperty=[&](const std::string& key){return v.levelScriptMode.readProperty(key);};
     console.projectCommand=[&](const std::string& key){
-        if(key.rfind("game.",0)==0)return key.find("ticket")!=std::string::npos||key=="game.setminorvictory"||
+        if(key.rfind("game.",0)==0)return rosterCommand(key)||key.find("ticket")!=std::string::npos||key=="game.setminorvictory"||
             key=="game.setmajorvictory"||key=="game.settimelimit";
         if(key=="object.create"||key=="object.absoluteposition"||key=="objecttemplate.create"||
            key=="objecttemplate.active"||key=="objecttemplate.effectonspawn"||key=="objecttemplate.seteffectonspawn")return true;
@@ -193,13 +292,25 @@ static ConquestCatalog loadModeCatalog(Vfs& v,const std::string& levelPrefix,con
             }
     };
     console.run({prefix+modeScript,{hosting?"host":"client"}});
+    std::vector<AiStartupInvocation> extra;
+    const auto entry=canonical(modeScript);
+    if(hosting&&v.levelScriptMode.role==LevelScriptMode::Role::Single&&
+       (entry=="singleplayeraxis.con"||entry=="singleplayerallied.con")&&
+       roster.game.teamSkins().empty()&&roster.game.kitTemplates().empty()&&builder.catalog().points.empty()){
+        extra=singlePlayerSupplements(v,prefix,console);
+        for(const auto& invocation:extra)console.run(invocation);
+    }
     for(const auto& diagnostic:console.diagnostics){
         const auto message=diagnostic.source.file+":"+std::to_string(diagnostic.source.line)+": "+diagnostic.message;
         if(!diagnostic.originalError)throw std::runtime_error(message);
         std::clog<<"Conquest console: "<<message<<'\n';
     }
-    auto result=builder.finish(hosting);
+    const bool ctf=v.levelScriptMode.gameplay==1;
+    auto result=builder.finish(hosting&&!ctf);
+    result.settings.captureTheFlag=ctf;
     result.startupScript=originalArchivePath(prefix+modeScript);
+    result.roster=roster.finish();
+    result.supplementalScripts=std::move(extra);
     return result;
 }
 ConquestCatalog ConquestCatalog::load(Vfs& assets,const std::string& prefix){return loadModeCatalog(assets,prefix,"conquest.con");}
@@ -228,8 +339,14 @@ ConquestState::ConquestState(ConquestCatalog c):catalog_(std::move(c)){
 #endif
     demand(s.maxPlayers>0&&s.maxPlayers<=maxLocalPlayers,"Invalid Conquest server capacity");
     demand(s.ticketLossPerDeath<=uint32_t(INT32_MAX),"Conquest death loss exceeds supported signed range");
+    if(s.captureTheFlag)for(const auto& base:catalog_.bases){
+        demand((base.team==1||base.team==2)&&base.pickupRadius>0&&base.captureRadius>0&&
+            std::isfinite(base.pickupRadius)&&std::isfinite(base.captureRadius)&&
+            base.returnSeconds>=0&&std::isfinite(base.returnSeconds),"Invalid flag base settings");
+        CaptureFlagState state;state.position=base.position;flags_.push_back(state);
+    }
     float scale=float(float(s.maxPlayers)*.0625f);
-    for(int t:{1,2}){
+    if(!s.captureTheFlag)for(int t:{1,2}){
         demand(s.ticketLossPerMinute[t]>=0&&s.ticketRatio>=0,"Negative Conquest ticket configuration");
         // Both restartMap and gameStatusPlaying multiply ratio*authored
         // first, then capacity scale. The score stores its truncated result;
@@ -287,13 +404,74 @@ std::vector<ConquestControlEvent> ConquestState::advanceFrame(float dt,const std
         if(event.teamChanged||event.binding!=ConquestBindingChange::None||!event.captureScorePlayers.empty())out.push_back(std::move(event));
     }return out;
 }
+int ConquestState::flagCarriedBy(int id)const{
+    for(size_t i=0;i<flags_.size();++i)if(flags_[i].location==CaptureFlagState::Location::Carried&&flags_[i].carrier==id)
+        return catalog_.bases[i].team;
+    return 0;
+}
+std::vector<std::pair<int,int>> ConquestState::advanceFlags(float dt,const std::vector<ConquestPlayer>& players){
+    using Location=CaptureFlagState::Location;
+    std::vector<std::pair<int,int>> captures;
+    if(!playing()||flags_.empty())return captures;
+    const auto& bases=catalog_.bases;
+    auto near=[](const auto& p,simd::float3 position,float r){
+        return p.alive&&(p.team==1||p.team==2)&&simd_length_squared(p.controlledPosition-position)<=r*r;
+    };
+    auto home=[&](size_t i){flags_[i]={};flags_[i].position=bases[i].position;};
+    // Resolve lost carriers and friendly returns before either team's capture
+    // check so the order of bases in the script cannot turn a return into a steal.
+    for(size_t i=0;i<flags_.size();++i){
+        auto& f=flags_[i];const auto& d=bases[i];
+        if(f.location==Location::Carried){
+            auto carrier=std::find_if(players.begin(),players.end(),[&](const auto& p){
+                return p.alive&&p.id==f.carrier&&p.team==3-d.team;
+            });
+            if(carrier!=players.end()){f.position=carrier->controlledPosition;continue;}
+            f.location=Location::Dropped;f.carrier=-1;f.remaining=d.returnSeconds;
+        }
+        if(f.location==Location::Dropped){
+            f.remaining-=dt;
+            if(f.remaining<=0||std::any_of(players.begin(),players.end(),[&](const auto& p){
+                return p.team==d.team&&near(p,f.position,d.pickupRadius);
+            }))home(i);
+        }
+    }
+    for(size_t i=0;i<flags_.size();++i){
+        auto& f=flags_[i];const auto& d=bases[i];
+        if(f.location==Location::Carried)continue;
+        for(const auto& p:players)if(p.team!=d.team&&near(p,f.position,d.pickupRadius)&&!flagCarriedBy(p.id)){
+            f.location=Location::Carried;f.carrier=p.id;f.position=p.controlledPosition;
+            break;
+        }
+    }
+    for(size_t i=0;i<flags_.size();++i){
+        const auto& f=flags_[i];if(f.location!=Location::Carried)continue;
+        const int team=3-bases[i].team;
+        for(size_t j=0;j<flags_.size();++j)if(bases[j].team==team&&flags_[j].location==Location::Home&&
+                simd_length_squared(f.position-bases[j].position)<=bases[j].captureRadius*bases[j].captureRadius){
+            captures.emplace_back(f.carrier,team);home(i);++captures_[team];
+            break;
+        }
+    }
+    return captures;
+}
 unsigned ConquestState::playerDied(int team,bool ai,bool network){
+    if(catalog_.settings.captureTheFlag)return 0;
     demand(team==1||team==2,"Invalid Conquest death team");if(!playing())return 0;
     unsigned loss=ai||network?1:catalog_.settings.ticketLossPerDeath;
     unsigned deducted=std::min(uint32_t(tickets_[team]),loss);tickets_[team]-=int(deducted);return deducted;
 }
 void ConquestState::advanceTickets(float dt,double worldTime,const std::array<ConquestTeamAvailability,3>& availability){
     demand(std::isfinite(dt)&&dt>=0&&std::isfinite(worldTime),"Invalid Conquest ticket time");if(!playing())return;
+    if(catalog_.settings.captureTheFlag){
+        const auto& settings=catalog_.settings;
+        if((settings.timeLimitSeconds&&worldTime>=settings.timeLimitSeconds)||
+           (settings.scoreLimit&&unsigned(std::max(captures_[1],captures_[2]))>=settings.scoreLimit)){
+            winner_=captures_[1]==captures_[2]?0:captures_[1]>captures_[2]?1:2;
+            victory_=winner_?3:0;
+        }
+        return;
+    }
     std::array<uint32_t,3> area={0,0,0};for(size_t i=0;i<points_.size();++i){const auto& p=points_[i];if(p.enabled&&(p.team==1||p.team==2))area[p.team]+=catalog_.points[i].areaValue[p.team];}
     // The original skips its player scan when BOTH teams have groups, leaving
     // both noAlive booleans true. Preserve that even for mod areaValue>100.

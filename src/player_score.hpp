@@ -3,6 +3,8 @@
 #include "spawn_menu.hpp"
 #include <cstdint>
 namespace bf {
+struct AiStartupCommand;
+struct AiStartupCommandResult;
 enum class PlayerScoreEvent : unsigned {FlagCapture=0,Attack=1,Defence=2,Kill=3,Death=4,DeathNoMessage=5,TeamKill=6,Spawned=7,Objective=8,ObjectiveTeamKill=9};
 struct PlayerScoreTotals {
     // Original BFPlayer +b0..cc / TeamScore +00..1c order.
@@ -22,6 +24,7 @@ struct PlayerScoreWeights {
     // the ordinary file only when the specialized file cannot be opened.
     // This bounded reader rejects unsupported CON rather than inventing it.
     static PlayerScoreWeights load(Vfs&,int originalGameMode);
+    AiStartupCommandResult dispatch(const AiStartupCommand&);
     void applyScript(const std::string&,const std::string& source);
 };
 class PlayerScoreState {

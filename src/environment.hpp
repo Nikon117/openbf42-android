@@ -84,7 +84,13 @@ struct WorldFog {
 struct LevelRenderSettings {
     WorldFog fog;
     StandardMeshLighting lighting;
+    // Only commands actually reached through the level's run/include chain.
+    // Resolve textures later, once the scene needs a visible water surface.
+    std::string waterScript;
+    std::vector<AiStartupCommand> weatherCommands;
+    static LevelRenderSettings load(Vfs&,const std::string& levelPrefix);
     OriginalConsoleBoolArgument fogEnableArgument,treeSwayArgument;
+    bool objectLightmaps=true;
     bool treeSwayEnabled=true; // Setup::loadWorld writes this before running scripts.
     bool assignedFogEnable=false,assignedFogColor=false,assignedFogStart=false,assignedFogEnd=false,assignedViewDistance=false;
     std::array<bool,4> assignedLighting{};

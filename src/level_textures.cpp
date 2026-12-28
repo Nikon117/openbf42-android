@@ -26,6 +26,7 @@ std::string LevelTexturePaths::resolve(const Vfs& assets,const std::string& auth
     if(authored.empty())return {};
     auto base=canonical(authored);
     auto ext=std::filesystem::path(base).extension().string();
+    if(ext==".bik")return base;
     if(ext==".dds"||ext==".tga")base.resize(base.size()-ext.size());
     // loadFile (0x22d544..0x22d58c) tests the direct candidate *before*
     // load (0x22d638) substitutes an alternative of that same extension.
@@ -44,6 +45,9 @@ std::string LevelTexturePaths::resolve(const Vfs& assets,const std::string& auth
         }
         return direct;
     }
+    // A shader may name a loose video without a suffix, even outside
+    // Texture/ (e.g. a mod's own media or lightmap folder).
+    if(ext.empty()&&assets.contains(base+".bik"))return base+".bik";
     return base+(ext==".tga"?".tga":".dds");
 }
 std::string LevelTexturePaths::resolveWithFallback(const Vfs& assets,const std::string& authored,bool required) const {

@@ -60,6 +60,8 @@ struct SoldierSpawnPoint {
     float minimumHeight=-1;
     bool active=true,enterOnSpawn=false,aiEnterOnSpawn=false,parachute=false;
     bool vehicleInstance=false;
+    int carrier=-1;
+    uint64_t kitOwner=0;
 };
 struct SoldierSpawnGroup {
     int id=0,team=-1;
@@ -68,6 +70,7 @@ struct SoldierSpawnGroup {
     std::vector<size_t> points;
     bool teamCanChange=true; // BFSpawnGroup constructor +0x1d.
     uint64_t membershipRevision=0;
+    std::string icon;
 };
 struct SpawnPointInputs {
     V3 worldPosition={0,0,0};
@@ -91,6 +94,9 @@ struct SoldierSpawnCatalog {
     // Keep declarations for groups whose last live SpawnPoint was removed.
     std::map<int,SoldierSpawnGroup> emptyGroups;
     void registerVehicle(size_t vehicle,const VehicleModel&,bool instance);
+    std::vector<size_t> freeWornPoints;
+    size_t registerWorn(int carrier,uint64_t kit,const std::string& name,
+                        const std::map<std::string,std::string>& properties,const M4& relative);
     void removePoint(size_t index);
     void assignControlPointGroup(int group,int team);
     std::vector<size_t> eligible(int group,int team,
