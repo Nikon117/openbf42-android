@@ -73,7 +73,7 @@ struct Controls {
     int held=0,pressed=0;
     SoldierMouseSettings infantry{.25f,false},land{.25f,false},air{.25f,false};
     enum Button { Fire=1,Alt=2,Jump=4,Use=8,Reload=16,Next=32,Crouch=64,Prone=128,Pickup=256,Seat=512,
-        ZoomMap=8192,Camera=16384,Gear=32768,FreeLook=65536,NextSeat=131072,PreviousSeat=262144,Walk=1<<22 };
+        ZoomMap=8192,Camera=16384,Gear=32768,FreeLook=65536,NextSeat=131072,PreviousSeat=262144,Walk=1<<22,Parachute=1<<23 };
     JeepLiveInput sample(JeepLiveWorld&);
 };
 struct Match {

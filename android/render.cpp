@@ -1564,6 +1564,41 @@ void Renderer::attachments(const VehicleWeaponState& state,const M4& parent,unsi
         }
     });
 }
+void Renderer::parachute(const SoldierPreview& actor,const SoldierBodyVisualModel& body,bool firstPerson){
+    const auto* animation=actor.parachuteAnimation();
+    if(!animation||actor.removed()||(actor.state().object.flags&1))return;
+    const auto root=actor.state().object.worldTransform();
+    for(const auto& child:body.definition.rig->parachute){
+        const auto& p=child.part;
+        // A child of a Bundle is an independent world model. Only parts
+        // directly on the soldier are filtered by its first-person view.
+        if(!child.nested&&!soldierVisualPartVisible(p,firstPerson,actor.seated(),0))continue;
+        const auto world=originalMatrixMultiply(p.relative,root);
+        if(!firstPerson&&!visible(world.columns[3].xyz,14.f))continue;
+        if(p.skin.empty()){
+            auto it=canopyAttachments.find(p.mesh);
+            if(it==canopyAttachments.end())it=canopyAttachments.emplace(p.mesh,loadVehicleMesh(m.assets,p.mesh)).first;
+            if(!queueActor(it->second,world,p.scale))mesh(it->second,world,p.scale);
+            continue;
+        }
+        auto& model=canopies[p.name];
+        if(!model){
+            model=std::make_unique<AnimatedBundleModel>(m.assets,p);
+            model->deferSkinUntilDraw=true;
+        }
+        // Animation clocks belong to each soldier. The renderer immediately
+        // copies the sampled bones (or CPU vertices) into this frame's batch.
+        model->restoreLocalBindPose();
+        model->update(*animation);
+        const auto& sk=model->skeleton();
+        if(lastSkeleton==&sk)lastSkeleton=nullptr;
+        auto& geo=model->geometry;
+        if(!queueActor(geo.mesh,world,p.scale,&geo,&sk)){
+            geo.update(sk);
+            mesh(geo.mesh,world,p.scale,true);
+        }
+    }
+}
 void Renderer::occupant(SoldierPreview& actor,const SoldierBodyVisualModel& body,const SoldierInventory* inv,bool local){
     if(actor.removed()||(actor.state().object.flags&1))return;
     auto root=actor.state().object.worldTransform();
@@ -1639,11 +1674,14 @@ void Renderer::occupant(SoldierPreview& actor,const SoldierBodyVisualModel& body
     attachments(held->firearms(),root*weapon->root(),local?1:2);
 }
 void Renderer::people(){
+    if(m.soldier->parachuteOpen()&&m.body)
+        parachute(*m.soldier,*m.body,m.soldier->firstPersonAnimation());
     if(!m.soldier->firstPersonAnimation()&&m.world->playerState().alive)
         occupant(*m.soldier,*m.body,m.world->soldierInventory(),true);
     if(!m.bots)return;
     for(auto& life:m.bots->soldierLives()){
         if(!life.body||life.actor->removed())continue;
+        if(life.actor->parachuteOpen())parachute(*life.actor,*life.body,false);
         occupant(*life.actor,*life.body,life.owner?life.owner->hand.inventory.get():nullptr,false);
     }
 }

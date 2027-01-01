@@ -258,18 +258,8 @@ SoldierVisualDefinition SoldierVisualDefinition::load(Vfs& assets,const std::str
     cameraChildren(out.name,0);
     std::stable_sort(out.cameras.begin(),out.cameras.end(),[](const auto& a,const auto& b){return a.cameraId<b.cameraId;});
     auto& levelGeometries=out.rig->geometryDeclarations;
-    for(const auto& ch:root.children) {
-        auto p=ch.part;p.relative=placementTransform(ch.position,ch.rotation);
-        auto object=objects.find(p.name);
-        if(p.randomVariants) {
-            out.unresolved.push_back("Random geometry selection requires original spawn draw: "+p.name);
-            out.parts.push_back(p);continue;
-        }
-        if(object==objects.end())if(auto leaf=externalObject(p.name);leaf&&(leaf->type=="simpleobject"||(leaf->type=="bundle"&&!leaf->geometry.empty())))
-            object=objects.emplace(p.name,*leaf).first;
-        if(object==objects.end()) {out.unresolved.push_back("Nonvisual/external child declaration: "+p.name);out.parts.push_back(std::move(p));continue;}
-        const auto& o=object->second;p.type=o.type;p.skeleton=o.skeleton;
-        if(o.geometry.empty())continue;
+    auto bindGeometry=[&](SoldierVisualPart& p,const Object& o){
+        p.type=o.type;p.skeleton=o.skeleton;
         auto g=geometries.find(o.geometry);
         if(g==geometries.end()){
             // GeometryTemplateManager resolves by global template name. A mod can
@@ -286,7 +276,49 @@ SoldierVisualDefinition SoldierVisualDefinition::load(Vfs& assets,const std::str
         if(auto shadow=o.properties.find("hasdynamicshadow");shadow!=o.properties.end())p.dynamicShadow=number(shadow->second)!=0;
         if(p.mesh.rfind("standardmesh/",0)!=0)p.mesh="standardmesh/"+p.mesh;
         if(std::filesystem::path(p.mesh).extension()!=".sm")p.mesh+=".sm";
-        demand(rigid||!p.skin.empty(),"Animated soldier geometry has no skin");out.parts.push_back(std::move(p));
+        demand(rigid||!p.skin.empty(),"Animated soldier geometry has no skin");
+    };
+    // The named child can be the AnimatedBundle itself or a geometry-free
+    // Bundle. Follow the same active declarations and transforms as the rig.
+    auto canopy=[&](auto&& self,SoldierVisualPart p,unsigned depth)->void{
+        demand(depth<64,"Recursive parachute hierarchy");
+        auto found=objects.find(p.name);
+        const auto* obj=found==objects.end()?externalObject(p.name):&found->second;
+        if(!obj)return;
+        if(auto state=obj->properties.find("setanimationstate");state!=obj->properties.end())
+            out.rig->parachuteState=state->second;
+        if(!obj->geometry.empty()&&(obj->type=="animatedbundle"||obj->type=="simpleobject"||obj->type=="bundle")){
+            // Resolve the child's sibling file before the global fallback.
+            // Looking up a radio language must not rescan all mounted assets.
+            if(!geometries.count(obj->geometry)){
+                auto file=canonical((std::filesystem::path(obj->source).parent_path()/"geometries.con").generic_string());
+                if(assets.contains(file))visit(file);
+            }
+            bindGeometry(p,*obj);
+            out.rig->parachute.push_back({p,depth!=0});
+        }
+        for(const auto& child:obj->children){
+            auto part=child.part;
+            part.relative=originalMatrixMultiply(placementTransform(child.position,child.rotation),p.relative);
+            self(self,std::move(part),depth+1);
+        }
+    };
+    for(const auto& ch:root.children) {
+        auto p=ch.part;p.relative=placementTransform(ch.position,ch.rotation);
+        auto object=objects.find(p.name);
+        if(p.randomVariants) {
+            out.unresolved.push_back("Random geometry selection requires original spawn draw: "+p.name);
+            out.parts.push_back(p);continue;
+        }
+        if(p.name=="parachute"){
+            canopy(canopy,p,0);
+            out.parts.push_back(std::move(p));continue;
+        }
+        if(object==objects.end())if(auto leaf=externalObject(p.name);leaf&&(leaf->type=="simpleobject"||(leaf->type=="bundle"&&!leaf->geometry.empty())))
+            object=objects.emplace(p.name,*leaf).first;
+        if(object==objects.end()) {out.unresolved.push_back("Nonvisual/external child declaration: "+p.name);out.parts.push_back(std::move(p));continue;}
+        if(object->second.geometry.empty())continue;
+        bindGeometry(p,object->second);out.parts.push_back(std::move(p));
     }
     return out;
 }

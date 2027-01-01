@@ -189,6 +189,8 @@ class Renderer {
     std::vector<CaptureModels> captureModels;
     std::map<std::string,std::unique_ptr<SoldierKitVisualModel>> worn;
     std::map<std::string,std::unique_ptr<HandheldModel>> botItems;
+    std::map<std::string,std::unique_ptr<AnimatedBundleModel>> canopies;
+    std::map<std::string,Mesh> canopyAttachments;
     struct InstanceBatch {Batch batch;bool skinned=false;std::vector<GLint> roots;GLuint vao=0;};
     std::map<std::pair<const void*,size_t>,size_t> instanceIndex;
     std::vector<InstanceBatch> instanceBatches;
@@ -262,6 +264,7 @@ class Renderer {
     std::vector<unsigned> vehicleDraws;
     std::vector<MountedTracers::Draw> tracerDraws;
     void attachments(const VehicleWeaponState&,const M4&,unsigned pass);
+    void parachute(const SoldierPreview&,const SoldierBodyVisualModel&,bool firstPerson);
     void occupant(SoldierPreview&,const SoldierBodyVisualModel&,const SoldierInventory*,bool local);
     std::vector<float> stream;
     std::vector<uint16_t> indices;

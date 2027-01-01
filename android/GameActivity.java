@@ -744,6 +744,9 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                 case KeyEvent.KEYCODE_BUTTON_R2:case KeyEvent.KEYCODE_CTRL_LEFT:flag=1;break;
                 case KeyEvent.KEYCODE_BUTTON_L2:flag=2;break;
                 case KeyEvent.KEYCODE_SPACE:case KeyEvent.KEYCODE_BUTTON_A:flag=4;break;
+                case KeyEvent.KEYCODE_9:
+                    if(down&&(mode!=2||profile!=FOOT))return false;
+                    flag=ACTION[PARACHUTE];break;
                 case KeyEvent.KEYCODE_E:flag=8;break;
                 case KeyEvent.KEYCODE_N:flag=8192;break;
                 case KeyEvent.KEYCODE_T:flag=2097152;break;

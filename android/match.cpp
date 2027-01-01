@@ -195,7 +195,7 @@ JeepLiveInput Controls::sample(JeepLiveWorld& world) {
         in.soldier.mouseX=soldierMouseAxis(dx*gain,1.f/30,infantry.sensitivity)+precision*gyroX/3.f;
         in.soldier.mouseY=soldierMouseAxis(dy*gain,1.f/30,infantry.sensitivity,infantry.invert)+precision*gyroY/2.5f;
         in.soldier.jump=pressed&Jump;
-        in.soldier.parachute=pressed&Jump;
+        in.soldier.parachute=pressed&Parachute;
         in.soldier.prone=pressed&Prone;
         in.soldier.crouch=held&Crouch;
         in.soldier.walk=held&Walk;

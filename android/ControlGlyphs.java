@@ -87,6 +87,12 @@ final class ControlGlyphs {
                     dot(0,-9,3.2f);line(-1,-4,-6,3);line(-4,0,3,1);line(3,1,9,-2);
                     line(-6,3,3,4);line(3,4,0,11);line(-6,3,-3,10);line(-3,10,-11,10);
                 }break;
+            case PARACHUTE:
+                path.reset();path.moveTo(-14,-1);path.cubicTo(-13,-18,13,-18,14,-1);
+                path.quadTo(9,-5,5,-1);path.quadTo(0,-5,-5,-1);path.quadTo(-9,-5,-14,-1);
+                c.drawPath(path,p);
+                line(-14,-1,-3,10);line(14,-1,3,10);line(-5,-1,-2,9);line(5,-1,2,9);
+                c.drawRoundRect(-3,9,3,13,1,1,p);break;
             case WALK:
                 dot(2,-10,3);line(1,-5,-2,3);line(0,-4,-6,-1);line(-6,-1,-8,3);
                 line(0,-4,5,1);line(5,1,10,1);line(-2,3,4,6);line(4,6,6,12);

@@ -7,7 +7,7 @@
 <p align="center">
   <a href="#使用基础-apk"><strong>使用基础 APK</strong></a> ·
   <a href="#安装模组">模组</a> ·
-  <a href="https://github.com/Nikon117/openbf42-android/releases/tag/v1.0.2">v1.0.2</a> ·
+  <a href="https://github.com/Nikon117/openbf42-android/releases/tag/v1.0.3">v1.0.3</a> ·
   <a href="../README.md">English</a>
 </p>
 
@@ -17,7 +17,7 @@
 
 ## 开始对局
 
-安装 [Debug 签名版 APK](https://github.com/Nikon117/openbf42-android/releases/download/v1.0.2/OpenBF42-Android-v1.0.2-base-debug-signed.apk)，打开一次后关闭游戏。把电脑版的 `Mods` 和 `Movies` 文件夹复制到 `Android/data/org.openbf42.mobile/files/OpenBF42/`，再打开游戏。选择 **Singleplay → Instant Battle**，即可开始人机对战。[BFNav](../src/bfnav) 负责步兵、车辆、舰船和飞机的寻路。
+安装 [Debug 签名版 APK](https://github.com/Nikon117/openbf42-android/releases/download/v1.0.3/OpenBF42-Android-v1.0.3-base-debug-signed.apk)，打开一次后关闭游戏。把电脑版的 `Mods` 和 `Movies` 文件夹复制到 `Android/data/org.openbf42.mobile/files/OpenBF42/`，再打开游戏。选择 **Singleplay → Instant Battle**，即可开始人机对战。[BFNav](../src/bfnav) 负责步兵、车辆、舰船和飞机的寻路。
 
 对局中点 **Setup** 或长按屏幕左上角，打开手机设置。**Edit layout** 可以分别调整步兵、地面载具、固定武器、飞机和舰船的按键位置、大小与透明度。使用体感飞行时，横握手机，保持舒适的角度，点 **Flight → Set neutral**，校准完成后点 **Save**。
 

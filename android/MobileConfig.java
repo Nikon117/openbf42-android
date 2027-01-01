@@ -9,14 +9,16 @@ import java.util.Arrays;
 final class MobileConfig {
     static final int FOOT=0,GROUND=1,FIXED=2,AIR=3,WATER=4,PROFILES=5;
     static final int FIRE=0,ALT=1,JUMP=2,USE=3,RELOAD=4,NEXT=5,CROUCH=6,PRONE=7,PICK=8,
-        SPAWN=9,MAP=10,SCORE=11,STICK=12,SETTINGS=13,LOOK=14,GEAR=15,ZOOM=16,RADIO=17,WALK=18,COUNT=19;
+        SPAWN=9,MAP=10,SCORE=11,STICK=12,SETTINGS=13,LOOK=14,GEAR=15,ZOOM=16,RADIO=17,WALK=18,PARACHUTE=19,COUNT=20;
     static final int HAS_SEATS=1,VERTICAL=2,PREVIEW=4,GEAR_UP=8,GEAR_DOWN=16,GEAR_FIXED=32,HAS_GEAR=64;
+    static final int CAN_DEPLOY=1<<8; // On foot only. Vehicles pack the park bay number here.
     static final String[] PROFILE_NAMES={"Infantry","Ground","Fixed guns","Aircraft","Ships"};
-    static final String[] NAME={"Fire","Aim","Jump","Use","Reload","Next weapon","Crouch","Prone","Pick up","Spawn","Map","Score","Joystick","Setup","Free look","Landing gear","Map zoom","Radio","Pace (Shift)"};
-    static final int[] ACTION={1,2,4,8,16,32,64,128,256,1024,2048,4096,0,0,65536,32768,8192,2097152,1<<22};
-    static final float[] X={-91,-85,-46,-186,-187,-264,-120,-194,58,52,112,172,138,232,-291,-270,-188,58,138};
-    static final float[] Y={354,238,445,288,385,445,452,460,228,38,38,38,390,38,248,328,153,145,264};
-    static final float[] R={43,30,27,30,26,27,26,25,27,24,24,24,69,24,27,27,19,23,26};
+    static final String[] NAME={"Fire","Aim","Jump","Use","Reload","Next weapon","Crouch","Prone","Pick up","Spawn","Map","Score","Joystick","Setup","Free look","Landing gear","Map zoom","Radio","Pace (Shift)","Parachute"};
+    // The native bridge transports these masks as floats. Keep all bits below 24.
+    static final int[] ACTION={1,2,4,8,16,32,64,128,256,1024,2048,4096,0,0,65536,32768,8192,2097152,1<<22,1<<23};
+    static final float[] X={-91,-85,-46,-186,-187,-264,-120,-194,58,52,112,172,138,232,-291,-270,-188,58,138,-270};
+    static final float[] Y={354,238,445,288,385,445,452,460,228,38,38,38,390,38,248,328,153,145,264,337};
+    static final float[] R={43,30,27,30,26,27,26,25,27,24,24,24,69,24,27,27,19,23,26,34};
     static int clamp(int n,int lo,int hi){return Math.max(lo,Math.min(hi,n));}
     static boolean header(int i){return i==SETTINGS||i>=SPAWN&&i<=SCORE;}
     static boolean applies(int p,int i,int flags){
@@ -25,6 +27,7 @@ final class MobileConfig {
             case STICK:return p!=FIXED;
             case JUMP:case CROUCH:return p==FOOT||p==AIR||((p==GROUND||p==WATER)&&(flags&VERTICAL)!=0);
             case PRONE:case WALK:return p==FOOT;
+            case PARACHUTE:return p==FOOT&&(flags&CAN_DEPLOY)!=0;
             case NEXT:case RELOAD:return p==FOOT||(flags&HAS_SEATS)!=0;
             case LOOK:return p==AIR||p==GROUND||p==WATER||p==FIXED;
             case GEAR:return p==AIR&&(flags&HAS_GEAR)!=0;

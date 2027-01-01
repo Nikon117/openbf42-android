@@ -23,6 +23,7 @@
 #include "original_object_template_methods160.hpp"
 #include <iomanip>
 #include <limits>
+#include <locale>
 #include <unordered_map>
 #pragma STDC FP_CONTRACT OFF
 namespace bf {
@@ -126,7 +127,18 @@ ParticleDistribution ParticleDistribution::parse(std::string text){auto values=s
     // for constant frame speeds. Do not change the RNG stream for constants.
     if(values.size()==3)values.push_back("0");
     demand(values.size()==4,"Invalid original particle distribution");ParticleDistribution p;
-    const std::map<std::string,Kind> kinds={{"crd_none",None},{"crd_uniform",Uniform},{"crd_exponential",Exponential},{"crd_normal",Normal}};auto kind=kinds.find(values[0]);demand(kind!=kinds.end(),"Unrecovered original particle distribution");p.kind=kind->second;p.first=scalar(values[1]);p.second=scalar(values[2]);p.signedValue=scalar(values[3])!=0;return p;}
+    const std::map<std::string,Kind> kinds={{"crd_none",None},{"crd_uniform",Uniform},{"crd_exponential",Exponential},{"crd_normal",Normal}};
+    auto kind=kinds.find(values[0]);demand(kind!=kinds.end(),"Unrecovered original particle distribution");
+    p.kind=kind->second;p.first=scalar(values[1]);p.second=scalar(values[2]);
+    // The PC reader (0x51c49e) extracts a numeric bool after the two floats.
+    // A trailing 0.5 reads as 0. Treating it as true can flip a finite bundle
+    // lifetime negative and leave its looping children without a deadline.
+    std::istringstream flag(values[3]);
+    flag.imbue(std::locale::classic());
+    bool sign=false;
+    if(flag>>sign)p.signedValue=sign;
+    return p;
+}
 ParticleCurve ParticleCurve::parse(std::string text){
     if(text.find_first_of("/|")==std::string::npos){
         std::istringstream in(text);float constant=0;

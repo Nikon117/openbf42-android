@@ -20,6 +20,16 @@ static void particleEffectTests(const std::function<void(const char*,const std::
         check(exponential.sample(ParticleDistribution::parse("CRD_EXPONENTIAL/0/180/0"))==0,"Exponential second argument is ignored in original");
         check(exponential.uniform()==10294256.f/16777216.f);
     });
+    test("Distribution sign uses the original numeric bool and preserves the random sequence",[]{
+        ParticleRandom random,control;
+        for(const char* flag:{"0","0.5","0.4","0.1",".5","16"}){
+            auto ttl=ParticleDistribution::parse(std::string("CRD_NONE/0.5/0.5/")+flag);
+            check(!ttl.signedValue&&random.sample(ttl)==.5f,"A disabled sign changed the lifetime");
+        }
+        check(random.uniform()==control.uniform(),"Disabled sign consumed a random draw");
+        check(ParticleDistribution::parse("CRD_UNIFORM/1/4/1.0").signedValue);
+        check(random.sample(ParticleDistribution::parse("CRD_NONE/-1/0/0"))==-1);
+    });
     test("Particle normal distribution uses cached second sample",[]{
         ParticleRandom random,control;
         auto normal=ParticleDistribution::parse("CRD_NORMAL/0/1/0");

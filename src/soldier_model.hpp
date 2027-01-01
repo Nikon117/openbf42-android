@@ -52,6 +52,10 @@ struct SoldierRigResources {
     std::map<std::string,Mesh> rigidParts;
     std::map<std::string,SoldierVisualPart> resolvedVariants;
     std::map<std::string,std::shared_ptr<const AnimatedBundleModel>> faces;
+    // Deployed equipment has its own skeleton and clock, separate from the body.
+    struct CanopyPart {SoldierVisualPart part;bool nested;};
+    std::vector<CanopyPart> parachute;
+    std::string parachuteState;
     size_t availableBytes=16*1024*1024;
 };
 struct SoldierVisualDefinition {

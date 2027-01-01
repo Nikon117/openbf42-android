@@ -40,11 +40,21 @@ if(argc>6&&std::string(argv[6]).rfind("hud=",0)==0){
                 defs["lamp"].type="light";
                 defs["loop"]={"emitter",{{"template","lamp"},{"looping","1"},{"startatcreation","1"}}};
                 defs["short"]={"effectbundle",{{"timetolive","CRD_NONE/1/0/0"}},{{"loop"}}};
+                defs["impact"]={"effectbundle",{{"timetolive","CRD_NONE/0.5/0.5/0.5"}},{{"loop"}}};
                 defs["wet"]=defs["short"];
                 defs["wet"].properties["mindistanceunderwatersurface"]="0";
                 defs["wet"].properties["maxdistanceunderwatersurface"]="2";
                 VehicleModels model;model.effectBindings=bindings;
-                const auto data=ParticleEffects::load(g->assets,model,{"short","wet"});
+                const auto data=ParticleEffects::load(g->assets,model,{"short","wet","impact"});
+                // Use a seed whose first sign sample would be negative.
+                ParticleRandom rng,reference;
+                ParticleScene impact(data,rng);
+                impact.start(1,"impact",matrix_identity_float4x4);
+                demand(rng.uniform()==reference.uniform(),"Constant effect used a random sign");
+                impact.update(.25f,9.82f);
+                demand(impact.activeEmitters()==1,"Finite effect never started");
+                impact.update(.25f,9.82f);impact.update(.125f,9.82f);
+                demand(impact.activeEmitters()==0,"Unowned impact kept its looping emitter");
                 ParticleScene fx(data,77);fx.setWaterLevel(1);
                 Scene scene;scene.objects={{"short","effectbundle","",1,1,-1},
                                            {"loop","emitter","",2,1,0},{"loop","emitter","",3,3,-1}};
@@ -60,10 +70,36 @@ if(argc>6&&std::string(argv[6]).rfind("hud=",0)==0){
             ParticleScene probe(library,77);w.configureParticleObjects(probe);
             probe.onVisualError([](auto& id,auto& what){std::cout<<"SKIP_VISUAL "<<id<<" "<<what<<std::endl;});
             probe.setWaterLevel(g->terrain.waterLevel);
+            bool missedDeadline=false;
             for(const auto& name:names){
                 auto pos=g->camera.columns[3].xyz+g->camera.columns[2].xyz*10.f;
                 pos.y=g->terrain.heightAt(pos.x,pos.z)+3;
                 const auto pose=placementTransform(pos,V3{});
+                if(const auto* limit=std::getenv("OB42_EFFECT_EXPIRY")){
+                    // Unowned impacts do not receive a stop event. Check
+                    // several samples, including across simulation rates.
+                    const float expiry=std::stof(limit);
+                    demand(std::isfinite(expiry)&&expiry>0&&expiry<=120,"Invalid effect expiry");
+                    unsigned started=0,late=0;
+                    size_t emitted=0,tails=0,remaining=0;
+                    for(int hz:{30,60,120}){
+                        ParticleScene fx(library,77);fx.setWaterLevel(g->terrain.waterLevel);
+                        for(unsigned id=1;id<=32;++id){
+                            fx.start(id,name,pose);
+                            started+=fx.hasSource(id);
+                        }
+                        for(int i=0;i<=int(std::ceil(expiry*hz));++i){
+                            fx.update(1.f/hz,-14.73f);
+                            emitted=std::max(emitted,fx.activeParticles());
+                        }
+                        late+=fx.activeEmitters();tails+=fx.activeParticles();
+                        for(int i=0;i<12*hz;++i)fx.update(1.f/hz,-14.73f);
+                        remaining+=fx.activeParticles();
+                    }
+                    std::cout<<"EXPIRY "<<name<<" started="<<started<<" late="<<late<<" peak="<<emitted
+                             <<" tails="<<tails<<" after12s="<<remaining<<std::endl;
+                    missedDeadline|=!started||late!=0;
+                }
                 bool live=false;size_t peak=0,objects=0;
                 std::set<std::string> layers;
                 for(int pass=0;pass<2;++pass){
@@ -181,6 +217,7 @@ if(argc>6&&std::string(argv[6]).rfind("hud=",0)==0){
                          <<" objects="<<objects<<" sounds="<<sounds.effect(name).size()<<std::endl;
             }
             probe.reset();
+            demand(!missedDeadline,"Missing transient effect or emitter outlived its expected duration");
             std::cout<<"PASS catalog "<<names.size()<<" effects"<<std::endl;
             return 0;
         }

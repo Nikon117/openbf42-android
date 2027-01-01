@@ -7,7 +7,7 @@
 <p align="center">
   <a href="docs/build.md"><strong>Build</strong></a> ·
   <a href="docs/mods.md">Mods</a> ·
-  <a href="https://github.com/Nikon117/openbf42-android/releases/tag/v1.0.2">v1.0.2</a> ·
+  <a href="https://github.com/Nikon117/openbf42-android/releases/tag/v1.0.3">v1.0.3</a> ·
   <a href="docs/zh-CN.md">简体中文</a>
 </p>
 
@@ -19,7 +19,7 @@
 
 You only need the [`Movies` and `Mods` folders](docs/build.md#where-to-put-the-game-files) from your PC game.
 
-1. Install the [debug-signed APK](https://github.com/Nikon117/openbf42-android/releases/download/v1.0.2/OpenBF42-Android-v1.0.2-base-debug-signed.apk). Open it once, close it, then copy both folders into `Android/data/org.openbf42.mobile/files/OpenBF42/`.
+1. Install the [debug-signed APK](https://github.com/Nikon117/openbf42-android/releases/download/v1.0.3/OpenBF42-Android-v1.0.3-base-debug-signed.apk). Open it once, close it, then copy both folders into `Android/data/org.openbf42.mobile/files/OpenBF42/`.
 2. Reopen the game, choose **Singleplay → Instant Battle** in the original menu and pick a map.
 3. Tap **Setup** in a match or hold the top-left corner to open **Mobile Settings**.
 

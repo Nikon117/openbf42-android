@@ -21,6 +21,13 @@ public final class MobileConfigTest {
                 (p,m,a)->m.getName().equals("edit")?editor:values.getOrDefault(a[0],a[1]));
         MobileConfig legacy=MobileConfig.load(prefs);
         check(legacy.layouts[FOOT].x[FIRE]==.67f&&legacy.layouts[FOOT].opacity[FIRE]==57&&legacy.gyro==2&&legacy.bots==128,"v11 migration");
+        check(WALK==18&&PARACHUTE==19&&legacy.layouts[FOOT].enabled[PARACHUTE],"Preserve prior layout slots");
+        check(action(FOOT,PARACHUTE)==(1<<23)&&action(FOOT,JUMP)==4,"Independent parachute input");
+        int simultaneous=action(FOOT,PARACHUTE)|action(FOOT,WALK)|action(FOOT,FIRE);
+        check((int)(float)simultaneous==simultaneous,"JNI input precision");
+        check(!applies(FOOT,PARACHUTE,0)&&applies(FOOT,PARACHUTE,CAN_DEPLOY),"Parachute visibility");
+        for(int p:new int[]{GROUND,FIXED,AIR,WATER})
+            check(!applies(p,PARACHUTE,-1),"Parachute in vehicle profile");
         for(int gain:legacy.gyroSensitivity)check(gain==143,"Legacy gyro migration");
         MobileConfig c=new MobileConfig();
         int cases=0;
@@ -78,6 +85,9 @@ public final class MobileConfigTest {
             check(Math.abs(plane.throttleAt(zero-.75f*travel,540)-.5f)<.001f,"Half power");
         }
         MobileConfig draft=new MobileConfig(c);
+        draft.layouts[FOOT].move(PARACHUTE,624,409,960,540);
+        draft.layouts[FOOT].size[PARACHUTE]=127;
+        draft.layouts[FOOT].opacity[PARACHUTE]=61;
         draft.layouts[FIXED].move(FIRE,275,331,960,540);draft.layouts[FIXED].enabled[USE]=false;
         draft.follow=true;draft.virtualKeys=false;draft.invertGyro=draft.invertTouch=true;
         for(int i=0;i<5;i++){
@@ -85,6 +95,10 @@ public final class MobileConfigTest {
             draft.gyroSensitivity[i]=143+i*19;
         }
         draft.save(prefs);MobileConfig restored=MobileConfig.load(prefs);
+        Layout foot=restored.layouts[FOOT];
+        check(foot.size[PARACHUTE]==127&&foot.opacity[PARACHUTE]==61,"Saved parachute appearance");
+        check(foot.hit(624,409,960,540,CAN_DEPLOY,false,false)==PARACHUTE,"Moved parachute hit");
+        check(foot.hit(624,409,960,540,0,false,false)<0&&foot.hit(624,409,960,540,CAN_DEPLOY,false,true)<0,"Hidden parachute steals input");
         check(restored.follow&&!restored.virtualKeys&&restored.invertTouch&&restored.invertGyro,"Options");
         check(Arrays.equals(draft.gyroSensitivity,restored.gyroSensitivity),"Gyro channels");
         check(Arrays.equals(draft.sensitivity,restored.sensitivity),"Sensitivity");

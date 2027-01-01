@@ -208,6 +208,7 @@ public:
     uint32_t nextAnimationRandom();
     uint64_t visualFrames() const;
     const AnimationInstance* parachuteAnimation() const;
+    bool canDeployParachute() const;
     bool parachuteOpen() const;
     void configureParachute(const std::string& commonSoldierData);
     unsigned pose() const;

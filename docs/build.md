@@ -17,7 +17,7 @@ Download the unsigned base APK and the matching source ZIP from [Releases](https
 To open the same file pickers from PowerShell, run `python android/build.py --base-apk`. For unattended packaging, pass both paths.
 
 ```powershell
-python android/build.py --base-apk "C:\Downloads\OpenBF42-Android-v1.0.2-base-unsigned.apk" --game "D:\Games\Battlefield 1942"
+python android/build.py --base-apk "C:\Downloads\OpenBF42-Android-v1.0.3-base-unsigned.apk" --game "D:\Games\Battlefield 1942"
 ```
 
 ## Where to put the game files

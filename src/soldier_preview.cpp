@@ -440,7 +440,12 @@ struct SoldierPreview::Impl {
         if(!parachute||bool(frame.support.flags&0x10)==open)return;
         if(open)frame.support.flags|=0x10;else frame.support.flags&=~0x10;
         parameters.drag=open?parachute->openDrag:parachute->normalDrag;
-        if(open)canopy.emplace(definitions,definitions.find("OpenParachute"));else canopy.reset();
+        if(open){
+            int state=-1;
+            if(projectileDefinition&&!projectileDefinition->rig->parachuteState.empty())
+                state=definitions.find(projectileDefinition->rig->parachuteState);
+            canopy.emplace(definitions,state>=0?state:definitions.find("OpenParachute"));
+        }else canopy.reset();
         const auto suffix=open?"ParachuteOpen":dead?"ParachuteDeadHitGround":"ParachuteHitGround";
         lower->setCurrent(definitions.find(std::string("Lb_")+suffix));
         setUpperState(definitions.find(std::string("Ub_")+suffix));
@@ -909,8 +914,7 @@ void SoldierPreview::stepInput(const SoldierPreviewInput& input) {
     demand(impl->lookLimits.has_value(),"Turning trial lacks original look limits");
     // This adapter currently supplies keyboard axes, not arbitrary analog axes.
     demand((input.forward==0||std::abs(input.forward)==1)&&(input.strafe==0||std::abs(input.strafe)==1),"Unsupported preview analog movement");
-    if(impl->parachute&&soldierDeploysParachute(input.parachute,impl->dead,impl->lower->name()=="Lb_ParachuteFall"))
-        impl->setParachuting(true);
+    if(input.parachute&&canDeployParachute())impl->setParachuting(true);
     impl->step(input.forward,input.strafe,input.walk,*impl->fixedHeading,input.jump,input.crouch,input.prone,&input);
 }
 void SoldierPreview::stepInput(const SoldierPreviewInput& input,const std::function<void()>& worldStep,const std::function<void(float)>& vehicleContacts) {
@@ -928,7 +932,7 @@ bool SoldierPreview::beginPlayerSimulation(const SoldierPreviewInput& input){
     demand(std::isfinite(input.forward)&&std::isfinite(input.strafe)&&std::abs(input.forward)<=16&&std::abs(input.strafe)<=16,
         "Independent movement requires decoded original action axes");
     if(i.removed()||!i.stopped.empty())return false;
-    if(i.parachute&&soldierDeploysParachute(input.parachute,i.dead,i.lower->name()=="Lb_ParachuteFall"))i.setParachuting(true);
+    if(input.parachute&&canDeployParachute())i.setParachuting(true);
     i.restoredFromSeat=false;i.playerPhase=Impl::PlayerPhase::Normal;i.deferPlayerPhysics=true;
     try{i.step(input.forward,input.strafe,input.walk,*i.fixedHeading,input.jump,input.crouch,input.prone,&input);}
     catch(...){i.deferPlayerPhysics=false;i.playerPhase=Impl::PlayerPhase::Idle;throw;}
@@ -1312,6 +1316,9 @@ void SoldierPreview::triggerReloadAnimation() {
 }
 void SoldierPreview::setItemReady(bool ready){impl->itemReady=ready;}
 const AnimationInstance* SoldierPreview::parachuteAnimation() const{return impl->canopy?&*impl->canopy:nullptr;}
+bool SoldierPreview::canDeployParachute() const{
+    return impl->parachute&&impl->lower&&soldierDeploysParachute(true,impl->dead,impl->lower->name()=="Lb_ParachuteFall");
+}
 bool SoldierPreview::parachuteOpen() const{return impl->frame.support.flags&0x10;}
 void SoldierPreview::configureParachute(const std::string& source) {
     auto& i=*impl;demand(i.lower&&i.lookLimits&&i.swimmingEnabled&&i.definitions.find("Lb_ParachuteOpen")>=0&&

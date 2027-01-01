@@ -481,7 +481,12 @@ struct Client {
     }
     int touchFlags(){
         int park=vehiclePark()?128:0;
-        if(!game||!game->world->driving()){touchModel=nullptr;return park;}
+        if(!game||!game->world->driving()){
+            touchModel=nullptr;
+            // Only vehicles carry a bay number. On foot bit 8 reflects the
+            // same fall state the simulation tests when consuming a tap.
+            return park|(game&&game->soldier->canDeployParachute()?1<<8:0);
+        }
         auto& w=*game->world;
         int flags=ui->field.seats.size()>1?1:0;
         const auto& model=w.modelDefinition(*w.drivenModel());
